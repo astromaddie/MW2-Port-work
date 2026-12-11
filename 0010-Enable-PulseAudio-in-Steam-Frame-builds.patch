@@ -1,0 +1,37 @@
+From a3ead8ea178cb55588f66e6cc7da0e6fab95fe6b Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 00:43:57 +0900
+Subject: [PATCH] Enable PulseAudio in Steam Frame builds
+
+---
+ docs/STEAM_FRAME.md        | 2 ++
+ scripts/build_frame_sdl.sh | 6 +++++-
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index e6a3727..003f46b 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -81,3 +81,5 @@ I raised the shortcut to 2064 × 2064 per eye at 120 Hz. With `MW2_VR_SMOKE=1 MW
+ I compared the old and new shaders by reading back the direct OpenXR eye images at 2064 × 2064. All 4,260,096 pixels per eye matched in the fixed front and rear views of YELLSCN1.
+ 
+ I raised the Frame shortcut to 2160 × 2160 per eye at 120 Hz after repeating the 12-second runs. YELLSCN1 and CYANSCN1 each delivered 119.87 stereo fps in the steady window. PINKSCN1 delivered 119.75 fps. YELLSCN1 took 1.50 ms at p95 for CPU-side submission and the last second of the rear-view segment took 2.84 ms at median on the application GPU command buffer. Mission Select launched TNW1SCN1 and averaged 119.12 stereo fps across the measured window, including the transition.
++
++The bundled SDL build now loads the Frame's PulseAudio client. Point `PKG_CONFIG_PATH` at the ARM64 PulseAudio development prefix when running `scripts/build_frame_sdl.sh`. With the stereo playback stream open and the CD track and effects mixing, YELLSCN1 delivered 119.75 fps at 2160 per eye and 120 Hz. Submission work stayed at 1.50 ms at p95.
+diff --git a/scripts/build_frame_sdl.sh b/scripts/build_frame_sdl.sh
+index 52c706f..6602979 100755
+--- a/scripts/build_frame_sdl.sh
++++ b/scripts/build_frame_sdl.sh
+@@ -24,7 +24,11 @@ cmake -S "$sdl" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+     -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_STATIC=OFF \
+     -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF \
+     -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF \
+-    -DSDL_ALSA=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=OFF -DSDL_JACK=OFF -DSDL_SNDIO=OFF \
++    -DSDL_ALSA=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=ON -DSDL_PULSEAUDIO_SHARED=ON -DSDL_JACK=OFF -DSDL_SNDIO=OFF \
+     -DSDL_LIBUDEV=OFF -DSDL_DBUS=OFF -DSDL_IBUS=OFF -DSDL_GPU_OPENXR=ON
++if ! grep -q '^#define SDL_AUDIO_DRIVER_PULSEAUDIO_DYNAMIC "libpulse.so.0"' "$build/include-config-release/build_config/SDL_build_config.h"; then
++    printf 'An ARM64 libpulse development prefix is required in PKG_CONFIG_PATH.\n' >&2
++    exit 1
++fi
+ cmake --build "$build" --parallel 8
+ cmake --install "$build" --prefix "$prefix"
