@@ -1,0 +1,22 @@
+From 11a13efff7e95828a887e9538b2451267fa71d92 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Fri, 11 Dec 2026 16:44:32 +0900
+Subject: [PATCH 4/5] Record Steam Frame timing at 1728 per eye and 120 Hz
+
+---
+ docs/STEAM_FRAME.md | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 7512320..0d1f09c 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -53,6 +53,7 @@ On 2026-12-11, the Steam-launched menu smoke run opened the mission list, switch
+ | --- | --- | --- |
+ | 120 Hz at 2160 × 2160 | CYANSCN1 with the original fence and separate copy submission | 583 in 12.01 s |
+ | 120 Hz at 2160 × 2160 | CYANSCN1 after combining rendering and copies, with pixel captures disabled | 671 in 12.02 s |
++| 120 Hz at 1728 × 1728 | CYANSCN1 with pixel captures disabled | 846 in 12.00 s |
+ | 72 Hz at 1728 × 1728 | Mission Select through Silent Thunder | 853 in 12.00 s |
+ 
+-SteamVR supplies the launch refresh rate and recommended render size. The build caps render size at 2160 per eye. The installed shortcut uses 72 Hz at 1728 × 1728. The 120 Hz run's frame periods stretched beyond 8.33 ms under cockpit load. These are short unattended runs.
++SteamVR supplies the launch refresh rate and recommended render size. The build caps render size at 2160 per eye. The installed shortcut uses 72 Hz at 1728 × 1728. The 120 Hz runs' frame periods stretched beyond 8.33 ms under cockpit load. At 1728 × 1728, the 95th-percentile submission work took 12.00 ms. These are short unattended runs.

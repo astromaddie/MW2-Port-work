@@ -1,0 +1,1101 @@
+From cc7460f53c1efc0f4ba682b07cd0102fb71076b9 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Fri, 11 Dec 2026 16:39:13 +0900
+Subject: [PATCH 3/5] Add Steam Frame mission menus and benchmark eye rendering
+
+---
+ Makefile                   |   2 +-
+ docs/STEAM_FRAME.md        |  18 ++-
+ docs/VR_ARCHITECTURE.md    |   6 +-
+ scripts/launch_frame_vr.sh |   8 +-
+ src/campaign_missions.h    |  15 ++
+ src/hud.c                  |   7 +-
+ src/hud.h                  |   1 +
+ src/rb.h                   |   1 +
+ src/rb_gpu.c               |   4 +-
+ src/xr_game.c              | 151 ++++++++++++++++-----
+ src/xr_game.h              |   8 +-
+ src/xr_menus.c             | 271 +++++++++++++++++++++++++++++++++++++
+ src/xr_menus.h             |  27 ++++
+ tools/glview.c             | 126 +++++++++++++++--
+ tools/mw2shell.c           |  12 +-
+ 15 files changed, 595 insertions(+), 62 deletions(-)
+ create mode 100644 src/campaign_missions.h
+ create mode 100644 src/xr_menus.c
+ create mode 100644 src/xr_menus.h
+
+diff --git a/Makefile b/Makefile
+index ab7c36a..3fd1598 100644
+--- a/Makefile
++++ b/Makefile
+@@ -181,7 +181,7 @@ ifeq ($(RB),gl12)
+   $(error XR=1 requires the SDL_GPU renderer)
+ endif
+   override CFLAGS += -DMW2_OPENXR $(OPENXR_CFLAGS)
+-  GL3D_SRC += src/xr_game.c
++  GL3D_SRC += src/xr_game.c src/xr_menus.c
+   RB_LIBS += $(OPENXR_LIBS)
+ endif
+ 
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 1108ff1..7512320 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -1,6 +1,6 @@
+ # Steam Frame
+ 
+-The mission build runs natively on the Frame through Steam Linux Runtime 4. It opens the DOS cockpit in OpenXR and starts CYANSCN1 by default. Pass another DOS scene name as the launcher's first argument.
++The mission build runs natively on the Frame through Steam Linux Runtime 4. It opens Mission Select in OpenXR. Browse Clan Wolf, Jade Falcon, or Cadet Training, read the briefing, and launch from the same headset session. For direct launches, pass the DOS scene name as the launcher's first argument.
+ 
+ ## Game Data
+ 
+@@ -17,10 +17,10 @@ Use the DOS installation and original CD as described in [Game Folder Setup](../
+ | X / Y | Cycle weapon / next target |
+ | Right Bumper / Left Bumper | Inspect target / cycle weapon group |
+ | D-Pad Left / Right / Up | Previous target / next nav point / objectives |
+-| Right Menu | Open or close the mission menu |
++| Right Menu | Open or close the pause menu |
+ | Left View | Hold for one second to recenter the seated view |
+ 
+-In the mission menu, D-pad navigates, A accepts, and B or a short press of View goes back.
++In Mission Select, D-pad left and right changes the list and up and down selects a mission. A opens the briefing and launches from there. Pointing at a row and pressing the right trigger also selects it. The pause menu has Resume Mission, Restart Mission, Mission Select, and Game Options. Use B or a short View press to go back.
+ 
+ ## Build
+ 
+@@ -44,3 +44,15 @@ Add the SDL and OpenXR licenses from the dependency checkouts. The Steam devkit
+ | Steam-launched cockpit | CYANSCN1 loaded from the DOS backup. SteamVR accepted the Frame controller bindings and reported the active Frame profile. Both 1728 × 1728 eyes rendered the world and cockpit at three headings. The unattended run submitted 853 stereo frames over 12.00 s of OpenXR display time. Scripted input moved the mech and fired a shot through the flight input path. |
+ 
+ For an unattended check, create the one-shot `smoke` file under the private data directory before starting the title through Steam. The script consumes it at launch. The diagnostic renders for 12 seconds, injects a short drive and firing sequence, and writes eye and HUD captures under `smoke-captures/`. It leaves the production save files as they were. Physical controller response needs a wearer check.
++
++## Menu and Display Checks
++
++On 2026-12-11, the Steam-launched menu smoke run opened the mission list, switched to Jade Falcon, opened the Silent Thunder briefing, and launched PINKSCN1 in the same OpenXR session. The menu capture was checked at its normal scale. Clan pilot registration and campaign progression remain in the desktop shell.
++
++| SteamVR Per-App Request | Test | Stereo Frames |
++| --- | --- | --- |
++| 120 Hz at 2160 × 2160 | CYANSCN1 with the original fence and separate copy submission | 583 in 12.01 s |
++| 120 Hz at 2160 × 2160 | CYANSCN1 after combining rendering and copies, with pixel captures disabled | 671 in 12.02 s |
++| 72 Hz at 1728 × 1728 | Mission Select through Silent Thunder | 853 in 12.00 s |
++
++SteamVR supplies the launch refresh rate and recommended render size. The build caps render size at 2160 per eye. The installed shortcut uses 72 Hz at 1728 × 1728. The 120 Hz run's frame periods stretched beyond 8.33 ms under cockpit load. These are short unattended runs.
+diff --git a/docs/VR_ARCHITECTURE.md b/docs/VR_ARCHITECTURE.md
+index feba5f4..fce16fb 100644
+--- a/docs/VR_ARCHITECTURE.md
++++ b/docs/VR_ARCHITECTURE.md
+@@ -1,8 +1,8 @@
+ # VR Architecture
+ 
+-The initial VR build starts in the DOS cockpit. The mech's torso and aim stay on the game controls, and headset tracking controls where the pilot looks. Positions use 100 game centimetres per metre. The seat uses the original model's eye attachment and a yaw-only anchor. Head translation is limited to 35 cm, and the cockpit camera skips the landing jolt. Initial recentering follows stable OpenXR focus. Hold View to recenter the seat.
++The VR build starts on a mission selection panel and loads the DOS cockpit in the same XR session. The mech's torso and aim stay on the game controls, and headset tracking controls where the pilot looks. Positions use 100 game centimetres per metre. The seat uses the original model's eye attachment and a yaw-only anchor. Head translation is limited to 35 cm, and the cockpit camera skips the landing jolt. Initial recentering follows stable OpenXR focus. Hold View to recenter the seat.
+ 
+-The launcher starts the flight loop in `tools/glview.c`. Each display frame takes its time from OpenXR. The existing DOS 30 Hz accumulator advances the simulation once for the pair of eye passes. Geometry, animation, and shared effects are prepared before the eye draws. The SDL_GPU Vulkan backend copies the finished eye and HUD images into the OpenXR swapchains and waits once before releasing them. Off-head standby stops simulation. Focus loss clears input and requires a return to neutral.
++The launcher starts the flight loop in `tools/glview.c`. Each display frame takes its time from OpenXR. The existing DOS 30 Hz accumulator advances the simulation once for the pair of eye passes. Geometry, animation, and shared effects are prepared before the eye draws. The SDL_GPU Vulkan backend records the eye and HUD copies in the same Vulkan command submission as rendering. The runtime synchronizes its reads with that queue before presenting. Off-head standby stops simulation. Focus loss clears input and requires a return to neutral.
+ 
+ | Draw | VR Placement |
+ | --- | --- |
+@@ -11,6 +11,6 @@ The launcher starts the flight loop in `tools/glview.c`. Each display frame take
+ | Smoke and weapon effects | The game advances effects once. Eye passes draw them at world depth and billboard up stays aligned to world up. |
+ | Instruments, targeting, and pause menu | The HUD is drawn once into a transparent seated panel. Its targeting projection matches the panel's field of view. |
+ | Inset cameras and satellite view | The existing instrument views render into the panel. |
+-| Clan shell and briefings | The current launcher enters a configured mission directly. Campaign navigation stays in the desktop shell. |
++| Mission Select, briefings, pause and results | A world-locked monoscopic panel with D-pad navigation and a pose-based Frame controller pointer. Returning to the mission or loading another one keeps the OpenXR session alive. |
+ 
+ `src/xr_game.c` owns device, session, action set, swapchain and frame lifetime. Controller actions go through the simulator's named controls and analog inputs. The desktop build omits XR with `XR` off. See [Steam Frame](STEAM_FRAME.md) for build and device evidence.
+diff --git a/scripts/launch_frame_vr.sh b/scripts/launch_frame_vr.sh
+index 928cd98..bd4f623 100755
+--- a/scripts/launch_frame_vr.sh
++++ b/scripts/launch_frame_vr.sh
+@@ -36,20 +36,26 @@ fi
+ 
+ # Handle scene argument
+ scene="${1:-CYANSCN1}"
++if [[ $# -eq 0 ]]; then export MW2_VR_MENU=1; else unset MW2_VR_MENU; fi
+ if [[ ! "$scene" =~ ^[a-zA-Z0-9_]{1,16}$ ]]; then
+     echo "Error: Invalid scene name '$scene'. Only ASCII alphanumeric/underscore allowed, max 16 chars." >&2
+     exit 1
+ fi
+ 
+ # Smoke test logic
++unset MW2_VR_PERF_ONLY
+ SMOKE_FILE="$APP_DATA_DIR/smoke"
+ if [[ -f "$SMOKE_FILE" ]]; then
++    IFS= read -r smoke_mode < "$SMOKE_FILE" || true
+     rm -- "$SMOKE_FILE"
++    if [[ "$smoke_mode" == menu ]]; then export MW2_VR_MENU=1 MW2_VR_MENU_SMOKE=1
++    else unset MW2_VR_MENU MW2_VR_MENU_SMOKE; fi
+     mkdir -p "$APP_DATA_DIR/smoke-captures"
+     cd "$APP_DATA_DIR/smoke-captures"
+     export MW2_VR_SMOKE=1
++    if [[ "$smoke_mode" == perf* ]]; then export MW2_VR_PERF_ONLY=1; fi
+ else
+-    unset MW2_VR_SMOKE
++    unset MW2_VR_SMOKE MW2_VR_MENU_SMOKE
+ fi
+ 
+ exec >"$LOG_FILE" 2>&1
+diff --git a/src/campaign_missions.h b/src/campaign_missions.h
+new file mode 100644
+index 0000000..22734fd
+--- /dev/null
++++ b/src/campaign_missions.h
+@@ -0,0 +1,15 @@
++#ifndef MW2_CAMPAIGN_MISSIONS_H
++#define MW2_CAMPAIGN_MISSIONS_H
++
++static const char *const CAMPAIGN_SCEN[2][16] = {
++    {"yellSCN1", "oranSCN1", "tealSCN1", "taupSCN1", "jennSCN1", "sablSCN1", "greySCN1", "browSCN1",
++     "amy_SCN1", "silvSCN1", "aquaSCN1", "kim_SCN1", "cyanSCN1", "maroSCN1", "goldSCN1", "irenSCN1"},
++    {"pinkSCN1", "greeSCN1", "red_SCN1", "fuchSCN1", "cindSCN1", "rustSCN1", "umbeSCN1", "tan_SCN1",
++     "heidSCN1", "plumSCN1", "whitSCN1", "jillSCN1", "puceSCN1", "blonSCN1", "bronSCN1", "marySCN1"}};
++static const char *const CAMPAIGN_TITLE[2][16] = {
++    {"Pyre Light", "Flame Tongue", "Blade Splint", "Temper Edge", "Trial 1", "Sable Flame", "Burning Chrome", "Scorching Sand",
++     "Trial 2", "Silver Staff", "Aquiline Fire", "Trial 3", "Cold Crescent", "Velvet Hammer", "Golden Spade", "Trial 4"},
++    {"Silent Thunder", "Arkham Bridge", "Mirror Cage", "Bone Machine", "Trial 1", "Bouk Obelisk", "Umber Wall", "Rogue Chariot",
++     "Trial 2", "Plum Wine", "Rust Heart", "Trial 3", "Armor Veil", "Iron Piston", "Bronze Anvil", "Trial 4"}};
++
++#endif
+diff --git a/src/hud.c b/src/hud.c
+index ec78bd0..c368260 100644
+--- a/src/hud.c
++++ b/src/hud.c
+@@ -17,6 +17,7 @@ struct hud_s {
+     int    have_pal, vw, vh;
+     float  ox, k, ky;      /* 4:3 area: left edge (px) and px per virtual unit across (k) and down (ky) */
+     float  ox0;            /* ox as hud_begin set it (hud_side moves ox to a window edge and back) */
++    float  text_scale;
+     float  n;              /* screen pixels per sprite pixel: 1, or lines / 768 above 768 lines (the K set at the
+                             * size it has at 1024 x 768, its Scale3x texture filtered linearly) */
+     rb_tex font_aa;       /* Scale3x coverage with white RGB under translucent edges */
+@@ -319,6 +320,7 @@ void hud_begin(hud *h, int w, int hp)
+     rb_blend(RB_BLEND_ALPHA);
+     rb_program(RB_PROG_HUD);
+     h->vw = w; h->vh = hp;
++    h->text_scale = 1.f;
+     h->k = (float)hp * 4.0f / 3.0f / 640.0f;
+     if ((float)w < (float)hp * 4.0f / 3.0f) h->k = (float)w / 640.0f;
+     h->ox = h->ox0 = ((float)w - 640.0f * h->k) * 0.5f;
+@@ -687,9 +689,12 @@ static float font_scale(const hud *h)
+     float r = floorf(h->n + 0.5f);
+     if (r < 1.0f) r = 1.0f;
+     /* within 15 % of a whole multiple: that multiple (pixel-exact); otherwise the true scale, sampled sharp bilinear */
+-    return fabsf(h->n - r) <= 0.15f * h->n ? r : h->n;
++    const float base = fabsf(h->n - r) <= 0.15f * h->n ? r : h->n;
++    return h->text_scale > 0 ? base * h->text_scale : base;
+ }
+ 
++void hud_text_scale(hud *h, float scale) { h->text_scale = scale; }
++
+ float hud_text(hud *h, float x, float y, const char *str, const float rgba[4])
+ {
+     float X = sx_(h, x), Y = sy_(h, y), X0 = X, aw, ah, n = font_scale(h);
+diff --git a/src/hud.h b/src/hud.h
+index dfb10cb..fb8735e 100644
+--- a/src/hud.h
++++ b/src/hud.h
+@@ -103,6 +103,7 @@ void hud_clip_off(hud *h);
+  * u32 width + width x height bytes). Returns 0 on success. */
+ int  hud_font_load(hud *h, prj_archive *a, const char *name);
+ /* Draw text with its top-left at virtual (x, y), tinted. Returns the width in virtual units. */
++void hud_text_scale(hud *h, float scale);  /* reset to 1 by hud_begin */
+ float hud_text(hud *h, float x, float y, const char *str, const float rgba[4]);
+ /* Width of text in virtual units (as hud_text would draw it). */
+ float hud_text_width(hud *h, const char *str);
+diff --git a/src/rb.h b/src/rb.h
+index 352167e..c01daee 100644
+--- a/src/rb.h
++++ b/src/rb.h
+@@ -86,6 +86,7 @@ void rb_finish(void);                    /* run everything recorded and wait for
+ #ifdef MW2_OPENXR
+ #include "xr_game.h"
+ int rb_xr_begin(mw2_vr_frame *frame);
++void rb_xr_menu(bool active);
+ void rb_xr_target(int eye, int w, int h);
+ #endif
+ void rb_present(void);                   /* run the frame and show the window's picture */
+diff --git a/src/rb_gpu.c b/src/rb_gpu.c
+index 2e6b7f7..f4fcd74 100644
+--- a/src/rb_gpu.c
++++ b/src/rb_gpu.c
+@@ -1271,6 +1271,8 @@ int rb_xr_begin(mw2_vr_frame *frame)
+     return g_xr_failed ? -2 : mw2_xr_begin(g_xr, frame);
+ }
+ 
++void rb_xr_menu(bool active) { mw2_xr_menu(g_xr, active); }
++
+ void rb_xr_target(int eye, int w, int h)
+ {
+     if (!g_eyes[eye]) g_eyes[eye] = rb_target_new(w, h, 1);
+@@ -1301,7 +1303,7 @@ void rb_present(void)
+         SDL_GPUTexture *images[MW2_XR_SURFACES];
+         for (int i = 0; i < MW2_XR_EYES; ++i) images[i] = g_eyes[i] ? g_tex[g_eyes[i]].t : NULL;
+         images[MW2_XR_HUD] = g_win_tex ? g_tex[g_win_tex].t : NULL;
+-        g_xr_failed = !SDL_SubmitGPUCommandBuffer(cb) || !mw2_xr_submit(g_xr, images);
++        g_xr_failed = !mw2_xr_submit(g_xr, cb, images);
+         list_reset();
+         return;
+     }
+diff --git a/src/xr_game.c b/src/xr_game.c
+index 331e810..319fca7 100644
+--- a/src/xr_game.c
++++ b/src/xr_game.c
+@@ -16,24 +16,28 @@ typedef struct {
+     XrRect2Di rect;
+ } surface;
+ 
++enum { EYE_SIZE = 2160, PERF_BUCKETS = 81 };
++
+ struct mw2_xr_game {
+     XrInstance instance;
+     XrSystemId system;
+     XrSession session;
+-    XrSpace local;
++    XrSpace local, pointer_space;
+     XrActionSet actions;
+-    XrAction buttons[VR_BUTTON_COUNT], sticks[2];
++    XrAction buttons[VR_BUTTON_COUNT], sticks[2], pointer;
+     XrView views[MW2_XR_EYES];
+-    XrPosef anchor;
++    XrPosef anchor, menu_panel;
+     XrFrameState state;
+     XrTime last_time, start_time, view_down, focused_since;
+     SDL_GPUDevice *gpu;
+     surface targets[MW2_XR_SURFACES];
+     mw2_vr_input input;
+     bool running, focused, exiting, pending, anchored, armed, smoke, logged_profile;
+-    bool view_recentered, focused_anchor;
++    bool view_recentered, focused_anchor, menu_active, menu_anchored;
+     unsigned submitted;
+-    Uint64 ready_deadline;
++    Uint64 ready_deadline, render_begin;
++    XrTime period;
++    unsigned perf_count, late_frames, render_histogram[PERF_BUCKETS];
+ };
+ 
+ static const XrViewConfigurationType stereo = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+@@ -105,7 +109,7 @@ static bool setup_input(mw2_xr_game *xr)
+     const XrActionSetCreateInfo set = {
+         .type = XR_TYPE_ACTION_SET_CREATE_INFO, .actionSetName = "flight", .localizedActionSetName = "Flight"
+     };
+-    XrActionSuggestedBinding bindings[VR_BUTTON_COUNT + 2];
++    XrActionSuggestedBinding bindings[VR_BUTTON_COUNT + 3];
+     XrInteractionProfileSuggestedBinding profile = {
+         .type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
+         .countSuggestedBindings = SDL_arraysize(bindings), .suggestedBindings = bindings
+@@ -119,6 +123,8 @@ static bool setup_input(mw2_xr_game *xr)
+                 "drive", "Throttle and Steer", "/user/hand/left/input/thumbstick") ||
+         !action(xr, &xr->sticks[1], &bindings[VR_BUTTON_COUNT + 1], XR_ACTION_TYPE_VECTOR2F_INPUT,
+                 "aim", "Aim Torso", "/user/hand/right/input/thumbstick") ||
++        !action(xr, &xr->pointer, &bindings[VR_BUTTON_COUNT + 2], XR_ACTION_TYPE_POSE_INPUT,
++                "menu_pointer", "Menu Pointer", "/user/hand/right/input/aim/pose") ||
+         !checked(xrStringToPath(xr->instance, FRAME_PROFILE, &profile.interactionProfile), "Frame interaction profile") ||
+         !checked(xrSuggestInteractionProfileBindings(xr->instance, &profile), "Frame suggested bindings"))
+         return false;
+@@ -126,7 +132,11 @@ static bool setup_input(mw2_xr_game *xr)
+     const XrSessionActionSetsAttachInfo attach = {
+         .type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, .countActionSets = 1, .actionSets = &xr->actions
+     };
+-    return checked(xrAttachSessionActionSets(xr->session, &attach), "xrAttachSessionActionSets");
++    const XrActionSpaceCreateInfo pointer = {
++        .type = XR_TYPE_ACTION_SPACE_CREATE_INFO, .action = xr->pointer, .poseInActionSpace.orientation.w = 1
++    };
++    return checked(xrAttachSessionActionSets(xr->session, &attach), "xrAttachSessionActionSets") &&
++           checked(xrCreateActionSpace(xr->session, &pointer, &xr->pointer_space), "xrCreateActionSpace");
+ }
+ 
+ static bool make_targets(mw2_xr_game *xr)
+@@ -160,8 +170,8 @@ static bool make_targets(mw2_xr_game *xr)
+             .type = XR_TYPE_SWAPCHAIN_CREATE_INFO,
+             .usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
+             .sampleCount = 1, .faceCount = 1, .arraySize = 1, .mipCount = 1,
+-            .width = hud ? MW2_XR_HUD_WIDTH : SDL_min(views[i].recommendedImageRectWidth, 1728),
+-            .height = hud ? MW2_XR_HUD_HEIGHT : SDL_min(views[i].recommendedImageRectHeight, 1728)
++            .width = hud ? MW2_XR_HUD_WIDTH : SDL_min(views[i].recommendedImageRectWidth, EYE_SIZE),
++            .height = hud ? MW2_XR_HUD_HEIGHT : SDL_min(views[i].recommendedImageRectHeight, EYE_SIZE)
+         };
+         if (!checked(SDL_CreateGPUXRSwapchain(xr->gpu, xr->session, &info, format,
+                                              &target->handle, &target->images), "SDL_CreateGPUXRSwapchain")) return false;
+@@ -205,7 +215,7 @@ static bool events(mw2_xr_game *xr)
+             xr->exiting = true;
+             return true;
+         }
+-        if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) xr->anchored = false;
++        if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) xr->anchored = xr->menu_anchored = false;
+         if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) xr->logged_profile = false;
+         if (event.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) continue;
+         const XrEventDataSessionStateChanged *change = (const void *)&event;
+@@ -301,6 +311,51 @@ static XrVector3f rotate(XrQuaternionf q, XrVector3f v)
+     return (XrVector3f){r.x, r.y, r.z};
+ }
+ 
++static XrPosef menu_pose(const mw2_xr_game *xr)
++{
++    const XrVector3f l = xr->views[0].pose.position, r = xr->views[1].pose.position;
++    const XrVector3f front = rotate(xr->views[0].pose.orientation, (XrVector3f){0,0,-1});
++    const float yaw = atan2f(-front.x,-front.z);
++    return (XrPosef){
++        .orientation = {0,sinf(yaw*.5f),0,cosf(yaw*.5f)},
++        .position = {(l.x+r.x)*.5f-2.f*sinf(yaw), (l.y+r.y)*.5f, (l.z+r.z)*.5f-2.f*cosf(yaw)}
++    };
++}
++
++void mw2_xr_menu(mw2_xr_game *xr, bool active)
++{
++    if (active && (!xr->menu_active || !xr->menu_anchored)) {
++        xr->menu_panel = menu_pose(xr);
++        xr->menu_anchored = true;
++    }
++    xr->menu_active = active;
++}
++
++static void menu_pointer(mw2_xr_game *xr, mw2_vr_frame *frame)
++{
++    if (!xr->menu_active || !xr->focused) return;
++    if (frame->input.pressed[VR_RECENTER] || !xr->menu_anchored) {
++        xr->menu_panel = menu_pose(xr);
++        xr->menu_anchored = true;
++    }
++    XrSpaceLocation aim = {.type = XR_TYPE_SPACE_LOCATION};
++    if (xrLocateSpace(xr->pointer_space, xr->local, xr->state.predictedDisplayTime, &aim) != XR_SUCCESS ||
++        (aim.locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) !=
++                             (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) return;
++    const XrPosef panel = xr->menu_panel;
++    const XrQuaternionf inverse = {0,-panel.orientation.y,0,panel.orientation.w};
++    const XrVector3f origin = rotate(inverse, (XrVector3f){
++        aim.pose.position.x-panel.position.x, aim.pose.position.y-panel.position.y, aim.pose.position.z-panel.position.z
++    });
++    const XrVector3f ray = rotate(inverse, rotate(aim.pose.orientation, (XrVector3f){0,0,-1}));
++    if (ray.z >= -1e-4f || origin.z <= 0) return;
++    const float t = -origin.z/ray.z;
++    frame->input.panel_x = .5f + (origin.x+t*ray.x)/1.9f;
++    frame->input.panel_y = .5f - (origin.y+t*ray.y)/1.425f;
++    frame->input.pointing = frame->input.panel_x >= 0 && frame->input.panel_x <= 1 &&
++                            frame->input.panel_y >= 0 && frame->input.panel_y <= 1;
++}
++
+ static void locate_eyes(mw2_xr_game *xr, mw2_vr_frame *frame)
+ {
+     const XrVector3f left = xr->views[0].pose.position, right = xr->views[1].pose.position;
+@@ -358,6 +413,11 @@ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+     if (begun != XR_FRAME_DISCARDED && !checked(begun, "xrBeginFrame")) return -2;
+     xr->pending = true;
+     const XrTime now = xr->state.predictedDisplayTime;
++    if (xr->period / 1000 != xr->state.predictedDisplayPeriod / 1000) {
++        xr->period = xr->state.predictedDisplayPeriod;
++        fprintf(stderr, "[openxr] predicted display period %.3f ms\n", (double)xr->period * 1e-6);
++    }
++    xr->render_begin = SDL_GetTicksNS();
+     if (!xr->start_time) xr->start_time = now;
+     const double elapsed = (double)(now - xr->start_time) * 1e-9;
+     if (xr->smoke && elapsed > 12.0) return -1;
+@@ -421,19 +481,23 @@ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+         .smoke = xr->smoke, .frame = xr->submitted
+     };
+     locate_eyes(xr, frame);
++    menu_pointer(xr, frame);
+     return 1;
+ }
+ 
+-bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUTexture *const surfaces[MW2_XR_SURFACES])
++bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUCommandBuffer *commands, SDL_GPUTexture *const surfaces[MW2_XR_SURFACES])
+ {
+-    if (!xr->pending) return false;
++    if (!xr->pending) {
++        SDL_CancelGPUCommandBuffer(commands);
++        return false;
++    }
+     XrCompositionLayerProjectionView eyes[MW2_XR_EYES] = {0};
+     const XrCompositionLayerProjection projection = {
+         .type = XR_TYPE_COMPOSITION_LAYER_PROJECTION, .space = xr->local,
+         .viewCount = MW2_XR_EYES, .views = eyes
+     };
+     const XrVector3f panel = rotate(xr->anchor.orientation, (XrVector3f){0, 0, -1.5f});
+-    const XrCompositionLayerQuad hud = {
++    XrCompositionLayerQuad hud = {
+         .type = XR_TYPE_COMPOSITION_LAYER_QUAD, .space = xr->local,
+         .layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+         .eyeVisibility = XR_EYE_VISIBILITY_BOTH,
+@@ -441,6 +505,10 @@ bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUTexture *const surfaces[MW2_XR_SURFAC
+         .pose = {xr->anchor.orientation, {xr->anchor.position.x + panel.x, xr->anchor.position.y + panel.y, xr->anchor.position.z + panel.z}},
+         .size = {1.18f, .885f}
+     };
++    if (xr->menu_active && xr->menu_anchored) {
++        hud.pose = xr->menu_panel;
++        hud.size = (XrExtent2Df){1.9f,1.425f};
++    }
+     const XrCompositionLayerBaseHeader *layers[] = {
+         (const XrCompositionLayerBaseHeader *)&projection, (const XrCompositionLayerBaseHeader *)&hud
+     };
+@@ -465,30 +533,39 @@ bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUTexture *const surfaces[MW2_XR_SURFAC
+         };
+     }
+     if (ok) {
+-        SDL_GPUCommandBuffer *cb = SDL_AcquireGPUCommandBuffer(xr->gpu);
+-        if (!cb) ok = false;
+-        else {
+-            SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cb);
+-            for (int i = 0; i < MW2_XR_SURFACES; ++i) {
+-                const surface *target = &xr->targets[i];
+-                const SDL_GPUTextureLocation src = {.texture = surfaces[i]};
+-                const SDL_GPUTextureLocation dst = {.texture = target->images[indices[i]]};
+-                /* Raw RGBA8 copy preserves encoded game colour when presented in the sRGB view. */
+-                SDL_CopyGPUTextureToTexture(pass, &src, &dst, (Uint32)target->rect.extent.width,
+-                                           (Uint32)target->rect.extent.height, 1, false);
+-            }
+-            SDL_EndGPUCopyPass(pass);
+-            SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
+-            ok = fence && SDL_WaitForGPUFences(xr->gpu, true, &fence, 1);
+-            if (!ok) SDL_WaitForGPUIdle(xr->gpu);
+-            if (fence) SDL_ReleaseGPUFence(xr->gpu, fence);
++        SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(commands);
++        for (int i = 0; i < MW2_XR_SURFACES; ++i) {
++            const surface *target = &xr->targets[i];
++            const SDL_GPUTextureLocation src = {.texture = surfaces[i]};
++            const SDL_GPUTextureLocation dst = {.texture = target->images[indices[i]]};
++            /* A raw RGBA8 copy preserves the encoded colour in the sRGB view. */
++            SDL_CopyGPUTextureToTexture(pass, &src, &dst, (Uint32)target->rect.extent.width,
++                                       (Uint32)target->rect.extent.height, 1, false);
+         }
++        SDL_EndGPUCopyPass(pass);
++        /* Submit rendering and copies on the Vulkan queue owned by this XR session.
++         * The runtime synchronizes its reads after this submission, per XR_KHR_vulkan_enable2.
++         * All queue submissions and release/end calls stay on this thread. */
++        ok = SDL_SubmitGPUCommandBuffer(commands);
+         if (!ok) fprintf(stderr, "[openxr] submit eye copies: %s\n", SDL_GetError());
+-    }
++    } else SDL_CancelGPUCommandBuffer(commands);
+     for (int i = 0; i < available; ++i)
+         if (!checked(xrReleaseSwapchainImage(xr->targets[i].handle, &release), "xrReleaseSwapchainImage")) ok = false;
+     if (!end_frame(xr, ok ? 2 : 0, ok ? layers : NULL) || !ok) return false;
+     ++xr->submitted;
++    if (xr->smoke) {
++        const XrTime age = xr->state.predictedDisplayTime - xr->start_time;
++        /* Exclude admission and readback frames from the work-time distribution. */
++        const bool capture_frame = !getenv("MW2_VR_PERF_ONLY") &&
++                                   (age / 1000000000 == 6 || age / 1000000000 == 10);
++        if (age > 2500000000 && !capture_frame) {
++            const Uint64 work = SDL_GetTicksNS() - xr->render_begin;
++            const unsigned bucket = (unsigned)SDL_min(work / 250000, PERF_BUCKETS - 1);
++            ++xr->render_histogram[bucket];
++            ++xr->perf_count;
++            if (xr->period > 0 && work > (Uint64)xr->period) ++xr->late_frames;
++        }
++    }
+     if (xr->submitted == 1 || (xr->smoke && xr->submitted % 120 == 0))
+         fprintf(stderr, "[openxr] stereo projections submitted %u\n", xr->submitted);
+     return true;
+@@ -499,6 +576,17 @@ void mw2_xr_stop(mw2_xr_game *xr)
+     if (!xr) return;
+     if (xr->pending) end_frame(xr, 0, NULL);
+     if (xr->gpu) SDL_WaitForGPUIdle(xr->gpu);
++    if (xr->perf_count) {
++        unsigned coverage = 0;
++        for (unsigned i = 0; i < PERF_BUCKETS; ++i) {
++            coverage += xr->render_histogram[i];
++            if (coverage * 100 >= xr->perf_count * 95) {
++                fprintf(stderr, "[vr-perf] submit work p95 %.2f ms, %u/%u above the display period\n",
++                        (double)(i + 1) * .25, xr->late_frames, xr->perf_count);
++                break;
++            }
++        }
++    }
+     if (xr->submitted)
+         fprintf(stderr, "[openxr] session complete: %u stereo frames, %.2f s of display time\n",
+                 xr->submitted, (double)(xr->state.predictedDisplayTime - xr->start_time) * 1e-9);
+@@ -507,6 +595,7 @@ void mw2_xr_stop(mw2_xr_game *xr)
+         if (target->images) SDL_DestroyGPUXRSwapchain(xr->gpu, target->handle, target->images);
+         else if (target->handle) xrDestroySwapchain(target->handle);
+     }
++    if (xr->pointer_space) xrDestroySpace(xr->pointer_space);
+     if (xr->local) xrDestroySpace(xr->local);
+     if (xr->session) xrDestroySession(xr->session);
+     if (xr->actions) xrDestroyActionSet(xr->actions);
+diff --git a/src/xr_game.h b/src/xr_game.h
+index 36b1e68..e19b09d 100644
+--- a/src/xr_game.h
++++ b/src/xr_game.h
+@@ -14,7 +14,8 @@ typedef enum {
+ } mw2_vr_button;
+ 
+ typedef struct {
+-    float move_x, move_y, aim_x, aim_y;
++    float move_x, move_y, aim_x, aim_y, panel_x, panel_y;
++    bool pointing;
+     bool held[VR_BUTTON_COUNT], pressed[VR_BUTTON_COUNT];
+ } mw2_vr_input;
+ 
+@@ -34,13 +35,16 @@ typedef struct {
+ 
+ struct SDL_GPUDevice;
+ struct SDL_GPUTexture;
++struct SDL_GPUCommandBuffer;
+ typedef struct mw2_xr_game mw2_xr_game;
+ 
+ mw2_xr_game *mw2_xr_new(void);
+ bool mw2_xr_device_props(mw2_xr_game *xr, uint32_t props);
+ bool mw2_xr_start(mw2_xr_game *xr, struct SDL_GPUDevice *gpu);
+ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame);  /* -2 error, -1 exit, 0 idle, 1 render */
+-bool mw2_xr_submit(mw2_xr_game *xr, struct SDL_GPUTexture *const surfaces[MW2_XR_SURFACES]);
++bool mw2_xr_submit(mw2_xr_game *xr, struct SDL_GPUCommandBuffer *commands,
++                   struct SDL_GPUTexture *const surfaces[MW2_XR_SURFACES]);
++void mw2_xr_menu(mw2_xr_game *xr, bool active);
+ void mw2_xr_stop(mw2_xr_game *xr);  /* release session and its textures before GPU device */
+ void mw2_xr_free(mw2_xr_game *xr);
+ 
+diff --git a/src/xr_menus.c b/src/xr_menus.c
+new file mode 100644
+index 0000000..5bb618b
+--- /dev/null
++++ b/src/xr_menus.c
+@@ -0,0 +1,271 @@
++#include "xr_menus.h"
++#include "bwd.h"
++#include "campaign_missions.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++enum { LIST_X = 42, LIST_W = 556, ROW_TOP = 106, ROW_H = 42, ROWS = 7, GROUPS = 4 };
++static const char *const groups[GROUPS] = {"Clan Wolf", "Jade Falcon", "Wolf Training", "Falcon Training"};
++static const char *const training[2][6] = {
++    {"TNW1SCN1", "TNW2SCN1", "TNW3SCN1", "TNW4SCN1", "TNW5SCN1", "TNW6SCN1"},
++    {"TNJ1SCN1", "TNJ2SCN1", "TNJ3SCN1", "TNJ4SCN1", "TNJ5SCN1", "TNJ6SCN1"}
++};
++static const char *const lessons[6] = {"Nav Computer", "Mech Handling", "Weapons Usage", "Hunting", "Inspection", "Trial"};
++
++static int count(int group) { return group < 2 ? 16 : 6; }
++static const char *scene(int group, int i) { return group < 2 ? CAMPAIGN_SCEN[group][i] : training[group - 2][i]; }
++static const char *title(int group, int i) { return group < 2 ? CAMPAIGN_TITLE[group][i] : lessons[i]; }
++
++int vr_menus_clan(const char *scene_name)
++{
++    for (int group = 1; group < GROUPS; group += 2)
++        for (int i = 0; i < count(group); ++i)
++            if (!strcasecmp(scene_name, scene(group, i))) return 1;
++    return 0;
++}
++
++void vr_menus_init(vr_menus *menu, const char *current, bool show_menu)
++{
++    *menu = (vr_menus){.page = show_menu ? VR_MENU_MISSIONS : VR_MENU_NONE, .has_mission = !show_menu};
++    for (int g = 0; g < GROUPS; ++g) {
++        for (int i = 0; i < count(g); ++i) {
++            if (strcasecmp(current, scene(g, i))) continue;
++            menu->group = g;
++            menu->scene = i;
++            return;
++        }
++    }
++}
++
++void vr_menus_pause(vr_menus *menu)
++{
++    menu->page = VR_MENU_PAUSE;
++    menu->row = 0;
++}
++
++void vr_menus_result(vr_menus *menu, const char *outcome)
++{
++    menu->page = VR_MENU_RESULT;
++    menu->row = 0;
++    menu->has_mission = false;
++    snprintf(menu->outcome, sizeof menu->outcome, "%s", outcome ? outcome : "Mission Ended");
++}
++
++static int first_row(int group, int chosen)
++{
++    const int last = count(group) - ROWS;
++    const int first = chosen - ROWS / 2;
++    return first < 0 || last < 0 ? 0 : first > last ? last : first;
++}
++
++/* The DOS briefing uses escaped breaks, tabs and centred lines.
++ * Raw line breaks are source wrapping. The situation is a separate page. */
++static void decode_briefing(char *text)
++{
++    if (!text) return;
++    char *out = text;
++    for (const char *in = text; *in; ++in) {
++        if (*in == '\\' && in[1]) {
++            const char code = *++in;
++            if (code == 's') break;
++            if (code == 'n') *out++ = '\n';
++            else if (code == 't') *out++ = ' ';
++            else if (code == 'c' && (out == text || out[-1] == '\n')) *out++ = '\v';
++        } else if (*in == '\r' || *in == '\n') {
++            if (out != text && out[-1] != ' ' && out[-1] != '\n' && out[-1] != '\v') *out++ = ' ';
++        } else *out++ = *in;
++    }
++    *out = 0;
++}
++
++static void open_briefing(vr_menus *menu, prj_archive *archive)
++{
++    bwd_mission mission;
++    vr_menus_free(menu);
++    if (bwd_mission_load(archive, scene(menu->group, menu->scene), &mission) == 0) {
++        menu->briefing = bwd_mission_text(&mission, "BRF1");
++        decode_briefing(menu->briefing);
++        bwd_mission_free(&mission);
++    }
++    menu->scroll = 0;
++    menu->row = 0;
++    menu->page = VR_MENU_BRIEFING;
++}
++
++static int move(int row, int n, const mw2_vr_input *in)
++{
++    return (row + n + (int)in->pressed[VR_DOWN] - (int)in->pressed[VR_UP]) % n;
++}
++
++static int pointed_row(const mw2_vr_input *in)
++{
++    const float x = in->panel_x * 640.f, y = in->panel_y * 480.f;
++    if (!in->pointing || x < LIST_X || x >= LIST_X + LIST_W || y < ROW_TOP) return -1;
++    const int row = (int)((y - ROW_TOP) / ROW_H);
++    return row < ROWS ? row : -1;
++}
++
++vr_menu_result vr_menus_update(vr_menus *menu, prj_archive *archive, const mw2_vr_input *in,
++                               const char *current, const char **chosen)
++{
++    *chosen = NULL;
++    const bool back = in->pressed[VR_BACK] || in->pressed[VR_MENU];
++    const bool click = in->pressed[VR_FIRE] && in->pointing;
++    const bool confirm = in->pressed[VR_JUMP];
++    const int hit = pointed_row(in);
++    switch (menu->page) {
++    case VR_MENU_NONE:
++        return VR_MENU_WAIT;
++    case VR_MENU_MISSIONS: {
++        if (back && menu->has_mission) {
++            vr_menus_pause(menu);
++            return VR_MENU_WAIT;
++        }
++        const int old_group = menu->group;
++        menu->group = (old_group + GROUPS + (int)in->pressed[VR_NAV] - (int)in->pressed[VR_PREV_TARGET]) % GROUPS;
++        if (click && in->panel_y >= .095f && in->panel_y < .18f) {
++            const int tab = (int)((in->panel_x * 640.f - LIST_X) / 139.f);
++            if (in->panel_x * 640.f >= LIST_X && tab >= 0 && tab < GROUPS) menu->group = tab;
++        }
++        if (menu->group != old_group) menu->scene = 0;
++        const int first = first_row(menu->group, menu->scene);
++        menu->scene = move(menu->scene, count(menu->group), in);
++        if (click && hit >= 0 && first + hit < count(menu->group)) {
++            menu->scene = first + hit;
++            open_briefing(menu, archive);
++        } else if (confirm) open_briefing(menu, archive);
++        return VR_MENU_WAIT;
++    }
++    case VR_MENU_BRIEFING:
++        if (back) { menu->page = VR_MENU_MISSIONS; return VR_MENU_WAIT; }
++        if (in->pressed[VR_UP] && menu->scroll > 0) --menu->scroll;
++        if (in->pressed[VR_DOWN] && menu->scroll < menu->row) ++menu->scroll;
++        if (!confirm && !(click && in->panel_x > .60f && in->panel_y >= .80f && in->panel_y <= .9f))
++            return VR_MENU_WAIT;
++        *chosen = scene(menu->group, menu->scene);
++        return VR_MENU_PLAY;
++    case VR_MENU_PAUSE:
++        menu->row = move(menu->row, 4, in);
++        if (click && hit >= 0 && hit < 4) menu->row = hit;
++        if (back || ((confirm || (click && hit == 0)) && menu->row == 0)) return VR_MENU_RESUME;
++        if (!confirm && !(click && hit >= 0 && hit < 4)) return VR_MENU_WAIT;
++        if (menu->row == 1) { *chosen = current; return VR_MENU_PLAY; }
++        if (menu->row == 3) return VR_MENU_OPTIONS;
++        menu->page = VR_MENU_MISSIONS;
++        return VR_MENU_WAIT;
++    case VR_MENU_RESULT:
++        menu->row = move(menu->row, 2, in);
++        if (click && hit >= 0 && hit < 2) menu->row = hit;
++        if (back || ((confirm || (click && hit == 1)) && menu->row == 1)) {
++            menu->page = VR_MENU_MISSIONS;
++            return VR_MENU_WAIT;
++        }
++        if (confirm || (click && hit == 0)) { *chosen = current; return VR_MENU_PLAY; }
++        return VR_MENU_WAIT;
++    }
++    return VR_MENU_WAIT;
++}
++
++static const float background[4] = {.025f,.045f,.059f,1}, ink[4] = {.85f,.94f,.87f,1},
++                   muted[4] = {.47f,.68f,.59f,1}, selected[4] = {.10f,.29f,.24f,1},
++                   accent[4] = {.42f,1.f,.75f,1}, hover[4] = {.07f,.17f,.17f,1};
++
++static void draw_row(hud *canvas, int row, const char *label, bool active, bool pointed)
++{
++    const float y = (float)(ROW_TOP + row * ROW_H);
++    if (active || pointed) hud_rect(canvas, LIST_X, y, LIST_W, ROW_H - 4, active ? selected : hover);
++    if (active) hud_rect(canvas, LIST_X, y, 3, ROW_H - 4, accent);
++    hud_text(canvas, LIST_X + 16, y + 12, label, active ? accent : ink);
++}
++
++/* Wrap at words to the measured HUD font width. Existing BRF records carry CR line endings. */
++static int briefing_lines(hud *canvas, const char *text, int first)
++{
++    if (!text || !*text) {
++        hud_text(canvas, LIST_X, 100, "Briefing Unavailable", muted);
++        return 0;
++    }
++    const int visible = 14;
++    int n = 0;
++    while (*text) {
++        bool centered = *text == '\v';
++        if (centered) ++text;
++        char line[120];
++        size_t used = 0, word = 0;
++        while (text[used] && text[used] != '\r' && text[used] != '\n' && used < sizeof line - 1) {
++            line[used] = text[used] == '\t' ? ' ' : text[used];
++            if (line[used] == ' ') word = used;
++            line[++used] = 0;
++            if (hud_text_width(canvas, line) > LIST_W) {
++                used = word ? word : used > 1 ? used - 1 : 1;
++                break;
++            }
++        }
++        line[used] = 0;
++        if (n >= first && n < first + visible) {
++            const float x = centered ? LIST_X + (LIST_W - hud_text_width(canvas, line))*.5f : LIST_X;
++            hud_text(canvas, x, 95.f + (float)(n - first)*19.f, line, ink);
++        }
++        ++n;
++        text += used;
++        while (*text == ' ' || *text == '\t') ++text;
++        if (*text == '\r') ++text;
++        if (*text == '\n') ++text;
++    }
++    return n > visible ? n - visible : 0;
++}
++
++void vr_menus_draw(vr_menus *menu, hud *canvas, const mw2_vr_input *in)
++{
++    const int hit = pointed_row(in);
++    hud_text_scale(canvas, 1.45f);
++    hud_rect(canvas, 0, 0, 640, 480, background);
++    hud_rect(canvas, LIST_X, 74, LIST_W, 1, muted);
++    switch (menu->page) {
++    case VR_MENU_MISSIONS: {
++        hud_text(canvas, LIST_X, 20, "Mission Select", accent);
++        for (int i = 0; i < GROUPS; ++i) {
++            const float x = (float)(LIST_X + i*139);
++            if (i == menu->group) hud_rect(canvas, x, 44, 134, 25, selected);
++            hud_text(canvas, x + 8, 52, groups[i], i == menu->group ? accent : muted);
++        }
++        const int first = first_row(menu->group, menu->scene);
++        for (int i = first; i < first + ROWS && i < count(menu->group); ++i)
++            draw_row(canvas, i - first, title(menu->group, i), menu->scene == i, hit == i - first);
++        hud_text(canvas, LIST_X, 437, "D-Pad: Browse   A: Briefing", muted);
++        break;
++    }
++    case VR_MENU_BRIEFING:
++        hud_text(canvas, LIST_X, 24, title(menu->group, menu->scene), accent);
++        hud_text(canvas, LIST_X, 49, groups[menu->group], muted);
++        /* The state keeps the last rendered scroll limit. */
++        menu->row = briefing_lines(canvas, menu->briefing, menu->scroll);
++        hud_rect(canvas, 390, 384, 208, 44, selected);
++        hud_text(canvas, 408, 400, "Launch Mission", accent);
++        hud_text(canvas, LIST_X, 437, "D-Pad: Scroll   A: Launch   B: Back", muted);
++        break;
++    case VR_MENU_PAUSE: {
++        static const char *const choices[] = {"Resume Mission", "Restart Mission", "Mission Select", "Game Options"};
++        hud_text(canvas, LIST_X, 25, "Mission Paused", accent);
++        for (int i = 0; i < 4; ++i) draw_row(canvas, i, choices[i], i == menu->row, i == hit);
++        hud_text(canvas, LIST_X, 437, "D-Pad: Choose   A: Select   B: Resume", muted);
++        break;
++    }
++    case VR_MENU_RESULT:
++        hud_text(canvas, LIST_X, 25, menu->outcome, accent);
++        draw_row(canvas, 0, "Replay Mission", menu->row == 0, hit == 0);
++        draw_row(canvas, 1, "Mission Select", menu->row == 1, hit == 1);
++        break;
++    case VR_MENU_NONE:
++        break;
++    }
++    if (in->pointing) hud_circle(canvas, in->panel_x * 640.f, in->panel_y * 480.f, 4.f, 2.f, accent);
++}
++
++void vr_menus_free(vr_menus *menu)
++{
++    free(menu->briefing);
++    menu->briefing = NULL;
++}
+diff --git a/src/xr_menus.h b/src/xr_menus.h
+new file mode 100644
+index 0000000..f640940
+--- /dev/null
++++ b/src/xr_menus.h
+@@ -0,0 +1,27 @@
++#ifndef MW2_XR_MENUS_H
++#define MW2_XR_MENUS_H
++
++#include "hud.h"
++#include "xr_game.h"
++
++typedef enum { VR_MENU_NONE, VR_MENU_MISSIONS, VR_MENU_BRIEFING, VR_MENU_PAUSE, VR_MENU_RESULT } vr_menu_page;
++typedef enum { VR_MENU_WAIT, VR_MENU_RESUME, VR_MENU_PLAY, VR_MENU_OPTIONS } vr_menu_result;
++
++typedef struct {
++    vr_menu_page page;
++    int group, scene, row, scroll;
++    bool has_mission;
++    char outcome[96];
++    char *briefing;
++} vr_menus;
++
++int vr_menus_clan(const char *scene_name);
++void vr_menus_init(vr_menus *menu, const char *scene, bool show_menu);
++void vr_menus_pause(vr_menus *menu);
++void vr_menus_result(vr_menus *menu, const char *outcome);
++vr_menu_result vr_menus_update(vr_menus *menu, prj_archive *archive, const mw2_vr_input *input,
++                               const char *current_scene, const char **chosen);
++void vr_menus_draw(vr_menus *menu, hud *canvas, const mw2_vr_input *input);
++void vr_menus_free(vr_menus *menu);
++
++#endif
+diff --git a/tools/glview.c b/tools/glview.c
+index 04fa31c..7bbbce8 100644
+--- a/tools/glview.c
++++ b/tools/glview.c
+@@ -231,6 +231,7 @@ static int dbg_keys(void)
+ }
+ #ifdef MW2_OPENXR
+ #include <signal.h>
++#include "xr_menus.h"
+ static int g_vr;
+ static volatile sig_atomic_t g_vr_stop;
+ 
+@@ -240,6 +241,7 @@ static void vr_stop(int sig)
+     g_vr_stop = 1;
+ }
+ static mw2_vr_frame g_vr_frame;
++static vr_menus g_vr_menu;
+ 
+ static int vr_held(const char *name)
+ {
+@@ -9244,6 +9246,41 @@ static void vr_dump(const char *path, int w, int h)
+     free(pixels);
+ }
+ 
++static void vr_menu_picture(bool loading)
++{
++    static const float black[4] = {0,0,0,1}, text[4] = {.54f,1.f,.79f,1};
++    const int w = MW2_XR_HUD_WIDTH, h = MW2_XR_HUD_HEIGHT;
++    rb_xr_menu(true);
++    rb_frame(w, h);
++    for (int i = 0; i < MW2_XR_EYES; ++i) {
++        const mw2_vr_eye *eye = &g_vr_frame.eyes[i];
++        rb_xr_target(i, eye->width, eye->height);
++        rb_viewport(0, 0, eye->width, eye->height);
++        rb_scissor(0,0,0,0,0);
++        rb_clear(black, 1, 1);
++    }
++    rb_target(0);
++    rb_viewport(0,0,w,h);
++    rb_scissor(0,0,0,0,0);
++    rb_clear(black, 1, 1);
++    hud_begin(g_hud,w,h);
++    if (loading) hud_text(g_hud, 245, 235, "Loading Mission", text);
++    else vr_menus_draw(&g_vr_menu, g_hud, &g_vr_frame.input);
++    hud_end(g_hud);
++    if (g_vr_frame.smoke && getenv("MW2_VR_MENU_SMOKE")) {
++        static bool catalog, briefing;
++        if (!loading && !catalog && g_vr_menu.page == VR_MENU_MISSIONS && g_vr_frame.elapsed > .8f) {
++            vr_dump("mw2-vr-menu-list.ppm",w,h);
++            catalog = true;
++        }
++        if (!loading && !briefing && g_vr_menu.page == VR_MENU_BRIEFING) {
++            vr_dump("mw2-vr-menu-briefing.ppm",w,h);
++            briefing = true;
++        }
++    }
++    rb_present();
++}
++
+ static void vr_scene(glr *r, glr_view *v, int w, int h)
+ {
+     float anchor[3];
+@@ -9265,7 +9302,7 @@ static void vr_scene(glr *r, glr_view *v, int w, int h)
+             rb_scissor(0, 0, 0, 0, 0);
+             rb_clear(black, 1, 1);
+         } else glr_draw(r, &view, eye->width, eye->height);
+-        if (dump) {
++        if (dump && !getenv("MW2_VR_PERF_ONLY")) {
+             char path[48];
+             snprintf(path, sizeof path, "mw2-vr-%u-eye-%d.ppm", next_dump, i);
+             vr_dump(path, eye->width, eye->height);
+@@ -9297,6 +9334,9 @@ int main(int argc, char **argv)
+     glr_view v;
+     int ati, mi = 0, ni = 0, camo = 0, clan = 0, running = 1, dragging = 0, msaa = 1, w, h, exit_code = 0;
+     glr_dos_gouraud dos_gouraud;
++#ifdef MW2_OPENXR
++    char vr_mission[16];
++#endif
+     const char *rec = argc > 4 ? argv[4] : MECHS[0], *mission = argc > 5 ? argv[5] : MISSIONS[0];
+ 
+ #ifdef MW2_CLASSIC_MAC
+@@ -9309,6 +9349,15 @@ int main(int argc, char **argv)
+         fprintf(stderr, "Steam Frame VR requires a DOS mission (dos @ SCENE)\n");
+         return 2;
+     }
++#endif
++#ifdef MW2_OPENXR
++    if (g_vr) {
++        snprintf(vr_mission, sizeof vr_mission, "%s", mission);
++        mission = vr_mission;
++        vr_menus_init(&g_vr_menu, mission, getenv("MW2_VR_MENU") != NULL);
++        clan = vr_menus_clan(mission);
++        setenv("MW2_CLAN", clan ? "1" : "0", 1);
++    }
+ #endif
+     if (argc < 4) { fprintf(stderr, "usage: %s MODELS.PRJ TEXTURES.PRJ ati|3dfx [RECORD MISSION]\n", argv[0]); return 2; }
+     if (!(ma = prj_open(argv[1], err, sizeof err)) || !(ta = prj_open(argv[2], err, sizeof err))) { fprintf(stderr, "%s\n", err); exit_code = 1; goto cleanup; }
+@@ -9571,7 +9620,7 @@ int main(int argc, char **argv)
+     glr_set_dos_gouraud(r, dos_gouraud);
+     if (load(r, win, ma, ta, ati, rec, mission, camo, clan) != 0) { exit_code = 1; goto cleanup; }
+ #ifdef MW2_OPENXR
+-    if (g_vr && (!g_sim_ok || !g_pl_ok)) {
++    if (g_vr && (!g_sim_ok || !g_pl_ok || !g_hud)) {
+         fprintf(stderr, "Could not load the requested cockpit mission\n");
+         exit_code = 1;
+         goto cleanup;
+@@ -9643,10 +9692,64 @@ int main(int argc, char **argv)
+                 if (g_sfx) sfx_pause(g_sfx, 1);
+                 continue;
+             }
+-            const mw2_vr_input *in = &g_vr_frame.input;
++            mw2_vr_input *in = &g_vr_frame.input;
++            if (g_vr_frame.smoke && getenv("MW2_VR_MENU_SMOKE")) {
++                static unsigned event;
++                const float t = g_vr_frame.elapsed;
++                if (event == 0 && t >= 1.15f) { in->pressed[VR_NAV] = true; ++event; }
++                else if (event == 1 && t >= 1.85f) { in->pressed[VR_JUMP] = true; ++event; }
++                else if (event == 2 && t >= 3.f) { in->pressed[VR_JUMP] = true; ++event; }
++            }
++            if (in->pressed[VR_MENU] && !g_mm_depth && g_vr_menu.page == VR_MENU_NONE) {
++                vr_menus_pause(&g_vr_menu);
++                in->pressed[VR_MENU] = false;
++            }
++            if (g_vr_menu.page != VR_MENU_NONE) {
++                if (g_sfx) sfx_pause(g_sfx, 1);
++                const char *chosen;
++                const vr_menu_result request = vr_menus_update(&g_vr_menu, ma, in, mission, &chosen);
++                if (request == VR_MENU_RESUME || request == VR_MENU_OPTIONS) {
++                    g_vr_menu.page = VR_MENU_NONE;
++                    if (request == VR_MENU_OPTIONS) {
++                        mm_open();
++                        in->pressed[VR_JUMP] = false;
++                        in->pressed[VR_FIRE] = false;
++                    }
++                    rb_xr_menu(false);
++                } else if (request == VR_MENU_PLAY) {
++                    const bool restart = g_vr_menu.has_mission || g_sim.now > 0 || strcasecmp(chosen, mission);
++                    /* Send the loading panel before replacing the mission, leaving the XR session open. */
++                    vr_menu_picture(true);
++                    if (restart) {
++                        if (chosen != mission) snprintf(vr_mission, sizeof vr_mission, "%s", chosen);
++                        music_stop();
++                        clan = vr_menus_clan(mission);
++                        setenv("MW2_CLAN", clan ? "1" : "0", 1);
++                        g_results_written = 0;
++                        g_cc_page = -1;
++                        g_show_objectives = g_satmap = 0;
++                        g_tgt_sel = g_tgt_thing = g_nav_sel = -1;
++                        g_mm_quit = g_mm_flee = g_fire_was = 0;
++                        g_camode = 0;
++                        g_pilot = g_cockpit = 1;
++                        if (load(r, win, ma, ta, ati, rec, mission, camo, clan) || !g_sim_ok || !g_pl_ok) {
++                            fprintf(stderr, "Could not load %s\n", mission);
++                            exit_code = 1;
++                            break;
++                        }
++                    }
++                    fprintf(stderr, "[openxr] mission menu launched %s\n", mission);
++                    g_vr_menu.has_mission = true;
++                    g_vr_menu.page = VR_MENU_NONE;
++                    rb_xr_menu(false);
++                    continue;
++                } else {
++                    vr_menu_picture(false);
++                    continue;
++                }
++            }
+             if (in->pressed[VR_MENU]) {
+                 if (g_mm_depth) mm_close_all();
+-                else mm_open();
+             } else if (g_mm_depth) {
+                 if (in->pressed[VR_BACK]) mm_key(SDLK_ESCAPE, 0);
+                 else if (in->pressed[VR_JUMP]) mm_key(SDLK_RETURN, 0);
+@@ -11981,11 +12084,15 @@ int main(int argc, char **argv)
+                 dos_exit_palette(r, clock - exit_started);
+             }
+         }
+-        if (g_sim_ok && g_world && g_sim.over && (
+ #ifdef MW2_OPENXR
+-            g_vr ||
++        if (g_vr && g_sim_ok && g_sim.over) {
++            write_results();
++            vr_menus_result(&g_vr_menu, msim_outcome_text(&g_sim));
++            vr_menu_picture(false);
++            continue;
++        }
+ #endif
+-            exit_fade_level() >= 1.0f)) {
++        if (g_sim_ok && g_world && g_sim.over && exit_fade_level() >= 1.0f) {
+             test_dump("over");   /* TEST hook */
+             write_results();
+             running = 0;
+@@ -13910,7 +14017,7 @@ int main(int argc, char **argv)
+             }
+         }
+ #ifdef MW2_OPENXR
+-        if (g_vr && g_vr_frame.smoke) {
++        if (g_vr && g_vr_frame.smoke && !getenv("MW2_VR_PERF_ONLY")) {
+             static bool saved_hud;
+             if (!saved_hud && g_vr_frame.elapsed >= 10.f) {
+                 vr_dump("mw2-vr-hud.ppm", w, h);
+@@ -13968,6 +14075,9 @@ int main(int argc, char **argv)
+     }
+     if (g_world) write_results();   /* left early: the shell still gets a result */
+ cleanup:
++#ifdef MW2_OPENXR
++    vr_menus_free(&g_vr_menu);
++#endif
+     drop_screen_free();
+ #ifndef MW2_RELEASE
+     if (g_perf_file) { fclose(g_perf_file); g_perf_file = NULL; }
+diff --git a/tools/mw2shell.c b/tools/mw2shell.c
+index 661ce6b..7169120 100644
+--- a/tools/mw2shell.c
++++ b/tools/mw2shell.c
+@@ -6,6 +6,7 @@
+  * the shell's tables (title: FUN_0002a410, hotspot table 0x7e7fc).
+  * Headless capture: MW2_SHELL_SHOT=out.ppm MW2_SHELL_FRAMES=n MW2_SHELL_MOUSE=x,y MW2_SHELL_SCREEN=id
+  */
++#include "campaign_missions.h"
+ #include "development.h"
+ #include "sdlcompat.h"   /* SDL3 (SDL2 in the legacy build: SDL=2) */
+ /* the 640 x 480 screen's scaling: SDL 3.4's pixel-art mode (nearest sampling with the pixel edges blended, so a
+@@ -2126,7 +2127,6 @@ static const int ROSTER_LXY[15][2] = {{543, 455}, {0, 0}, {0, 0}, {0, 0}, {0, 0}
+ 
+ static const char *RANK_TITLE[9] = {"Mechwarrior", "Star Commander", "Nova Commander", "Star Captain", "Nova Captain",
+                                     "Star Colonel", "Nova Colonel", "Galaxy Commander", "Khan"};   /* 0x7d394 */
+-static const char *CAMPAIGN_TITLE[2][16];
+ static int launch_campaign_m(int clan, int reg, int m);
+ static void star_reset_mission(int clan, int mission);
+ /* LAUNCH OLD MISSION's list (panel table 0x83ad0, items made by 0x38150): the name (font 0x91174) at (468, 92), the
+@@ -2401,16 +2401,6 @@ static int g_last_tons = -1, g_last_limit = -1;   /* the star's tonnage and the
+ 
+ /* ---- the campaigns (trials table 0x7f04c + clan x 4 -> 0x7ef14 / 0x7efb0): 9-byte records
+  * {scenario ptr, trial flag, title ptr}; the pilot's "missions done" (MW2REG +12) indexes them */
+-static const char *CAMPAIGN_SCEN[2][16] = {
+-    {"yellSCN1", "oranSCN1", "tealSCN1", "taupSCN1", "jennSCN1", "sablSCN1", "greySCN1", "browSCN1",
+-     "amy_SCN1", "silvSCN1", "aquaSCN1", "kim_SCN1", "cyanSCN1", "maroSCN1", "goldSCN1", "irenSCN1"},
+-    {"pinkSCN1", "greeSCN1", "red_SCN1", "fuchSCN1", "cindSCN1", "rustSCN1", "umbeSCN1", "tan_SCN1",
+-     "heidSCN1", "plumSCN1", "whitSCN1", "jillSCN1", "puceSCN1", "blonSCN1", "bronSCN1", "marySCN1"}};
+-static const char *CAMPAIGN_TITLE[2][16] = {
+-    {"Pyre Light", "Flame Tongue", "Blade Splint", "Temper Edge", "Trial 1", "Sable Flame", "Burning Chrome", "Scorching Sand",
+-     "Trial 2", "Silver Staff", "Aquiline Fire", "Trial 3", "Cold Crescent", "Velvet Hammer", "Golden Spade", "Trial 4"},
+-    {"Silent Thunder", "Arkham Bridge", "Mirror Cage", "Bone Machine", "Trial 1", "Bouk Obelisk", "Umber Wall", "Rogue Chariot",
+-     "Trial 2", "Plum Wine", "Rust Heart", "Trial 3", "Armor Veil", "Iron Piston", "Bronze Anvil", "Trial 4"}};
+ static const int CAMPAIGN_TRIAL[2][16] = {{0,0,0,0,1,0,0,0,1,0,0,1,0,0,0,1}, {0,0,0,0,1,0,0,0,1,0,0,1,0,0,0,1}};
+ static int campaign_is_trial(int clan, int m) { return m >= 0 && m < 16 && CAMPAIGN_TRIAL[clan][m]; }   /* the mech is assigned */
+ 

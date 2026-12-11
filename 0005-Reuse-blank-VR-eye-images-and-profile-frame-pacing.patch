@@ -1,0 +1,365 @@
+From afe815b87c604f97cf0dca3f975303c9e08ce732 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Fri, 11 Dec 2026 18:07:01 +0900
+Subject: [PATCH 5/5] Reuse blank VR eye images and profile frame pacing
+
+---
+ docs/STEAM_FRAME.md |   4 ++
+ src/rb.h            |   1 +
+ src/rb_gpu.c        |  18 ++++++
+ src/xr_game.c       | 135 +++++++++++++++++++++++++++++++++++++++++---
+ src/xr_game.h       |   4 ++
+ tools/glview.c      |   8 +--
+ 6 files changed, 154 insertions(+), 16 deletions(-)
+
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 0d1f09c..3dbb2fa 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -57,3 +57,7 @@ On 2026-12-11, the Steam-launched menu smoke run opened the mission list, switch
+ | 72 Hz at 1728 × 1728 | Mission Select through Silent Thunder | 853 in 12.00 s |
+ 
+ SteamVR supplies the launch refresh rate and recommended render size. The build caps render size at 2160 per eye. The installed shortcut uses 72 Hz at 1728 × 1728. The 120 Hz runs' frame periods stretched beyond 8.33 ms under cockpit load. At 1728 × 1728, the 95th-percentile submission work took 12.00 ms. These are short unattended runs.
++
++I ran the menu smoke check through Steam at 72 Hz and 1728 × 1728 per eye. The mission list and briefing rendered, and the game went into the cockpit. The menu reused its black eye images on 215 frames. The Turnip trace showed one render pass and one image copy on those menu frames, for the panel.
++
++For cockpit timing, set `MW2_VR_SMOKE=1 MW2_VR_PERF_ONLY=1` and launch DOS scene `CYANSCN1` directly. The steady window reports actual stereo submissions, the OpenXR display period, and the p50 and p95 work for each stage. At 1728 × 1728 in 120 Hz mode, two runs delivered 64.7 to 64.8 stereo frames per second from seconds 3 through 11. Thread CPU stayed below 2 ms at p95. At the same resolution, a 90 Hz run delivered 83.0 stereo frames per second.
+diff --git a/src/rb.h b/src/rb.h
+index c01daee..3d69d68 100644
+--- a/src/rb.h
++++ b/src/rb.h
+@@ -87,6 +87,7 @@ void rb_finish(void);                    /* run everything recorded and wait for
+ #include "xr_game.h"
+ int rb_xr_begin(mw2_vr_frame *frame);
+ void rb_xr_menu(bool active);
++void rb_xr_blank_eyes(const mw2_vr_frame *frame);
+ void rb_xr_target(int eye, int w, int h);
+ #endif
+ void rb_present(void);                   /* run the frame and show the window's picture */
+diff --git a/src/rb_gpu.c b/src/rb_gpu.c
+index f4fcd74..14c5091 100644
+--- a/src/rb_gpu.c
++++ b/src/rb_gpu.c
+@@ -1273,6 +1273,19 @@ int rb_xr_begin(mw2_vr_frame *frame)
+ 
+ void rb_xr_menu(bool active) { mw2_xr_menu(g_xr, active); }
+ 
++void rb_xr_blank_eyes(const mw2_vr_frame *frame)
++{
++    if (mw2_xr_blank_eyes(g_xr)) return;
++    static const float black[] = {0, 0, 0, 1};
++    for (int i = 0; i < MW2_XR_EYES; ++i) {
++        const mw2_vr_eye *eye = &frame->eyes[i];
++        rb_xr_target(i, eye->width, eye->height);
++        rb_viewport(0, 0, eye->width, eye->height);
++        rb_scissor(0, 0, 0, 0, 0);
++        rb_clear(black, 1, 1);
++    }
++}
++
+ void rb_xr_target(int eye, int w, int h)
+ {
+     if (!g_eyes[eye]) g_eyes[eye] = rb_target_new(w, h, 1);
+@@ -1296,10 +1309,15 @@ void rb_present(void)
+         for (i = 0; i < g_ncmd; i++) { ndraw += g_cmd[i].type == C_DRAW && g_cmd[i].prog != RB_PROG_HUD; npass += g_cmd[i].type != C_DRAW && g_cmd[i].type != C_CLEAR; }
+         t0 = SDL_GetPerformanceCounter();
+     }
++#ifdef MW2_OPENXR
++    const bool trace = mw2_xr_profiling(g_xr);
++    const Uint64 before = trace ? SDL_GetTicksNS() : 0;
++#endif
+     cb = acquire();
+     exec_list(cb);
+ #ifdef MW2_OPENXR
+     if (g_xr) {
++        if (trace) mw2_xr_encoded(g_xr, before, SDL_GetTicksNS() - before, (unsigned)g_ncmd, g_upn + g_stn);
+         SDL_GPUTexture *images[MW2_XR_SURFACES];
+         for (int i = 0; i < MW2_XR_EYES; ++i) images[i] = g_eyes[i] ? g_tex[g_eyes[i]].t : NULL;
+         images[MW2_XR_HUD] = g_win_tex ? g_tex[g_win_tex].t : NULL;
+diff --git a/src/xr_game.c b/src/xr_game.c
+index 319fca7..9f0ef72 100644
+--- a/src/xr_game.c
++++ b/src/xr_game.c
+@@ -6,6 +6,7 @@
+ #include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <time.h>
+ 
+ #define FRAME_PROFILE "/interaction_profiles/valve/frame_controller_valve"
+ #define FRAME_EXTENSION "XR_VALVE_frame_controller_interaction"
+@@ -18,6 +19,50 @@ typedef struct {
+ 
+ enum { EYE_SIZE = 2160, PERF_BUCKETS = 81 };
+ 
++enum { PERF_SAMPLES = 2048 };
++typedef enum { PERF_WAIT, PERF_RECORD, PERF_ENCODE, PERF_IMAGES, PERF_SUBMIT,
++               PERF_RELEASE, PERF_THREAD, PERF_STAGES } perf_stage;
++
++typedef struct {
++    Uint64 samples[PERF_STAGES][PERF_SAMPLES];
++    Uint64 wait, cpu_at, encode_at, encode, commands, upload_bytes;
++    XrTime first, last, nominal_period;
++    unsigned count;
++} perf_trace;
++
++static Uint64 thread_time_ns(void)
++{
++    struct timespec cpu;
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu)) return 0;
++    return (Uint64)cpu.tv_sec * 1000000000u + (Uint64)cpu.tv_nsec;
++}
++
++static int compare_ns(const void *a, const void *b)
++{
++    const Uint64 x = *(const Uint64 *)a, y = *(const Uint64 *)b;
++    return (x > y) - (x < y);
++}
++
++static void print_profile(perf_trace *trace)
++{
++    if (!trace || trace->count < 2) return;
++    static const char *const stages[] = {"xr wait", "game and record", "GPU encode",
++        "swapchain wait", "queue submit", "release and end", "thread CPU"};
++    const double seconds = (double)(trace->last - trace->first) * 1e-9;
++    if (seconds > 0.0) fprintf(stderr,
++        "[vr-perf] steady window %.3f s, %u intervals, %.2f fps, nominal %.3f ms, %.0f commands/frame, %.1f KiB uploaded/frame\n",
++        seconds, trace->count - 1, (double)(trace->count - 1) / seconds,
++        (double)trace->nominal_period * 1e-6, (double)trace->commands / trace->count,
++        (double)trace->upload_bytes / (1024.0 * trace->count));
++    for (int i = 0; i < PERF_STAGES; ++i) {
++        Uint64 *values = trace->samples[i];
++        qsort(values, trace->count, sizeof *values, compare_ns);
++        fprintf(stderr, "[vr-perf] %s p50 %.3f ms p95 %.3f ms\n",
++            stages[i], (double)values[(trace->count - 1) / 2] * 1e-6,
++            (double)values[(trace->count * 95 + 99) / 100 - 1] * 1e-6);
++    }
++}
++
+ struct mw2_xr_game {
+     XrInstance instance;
+     XrSystemId system;
+@@ -34,8 +79,10 @@ struct mw2_xr_game {
+     mw2_vr_input input;
+     bool running, focused, exiting, pending, anchored, armed, smoke, logged_profile;
+     bool view_recentered, focused_anchor, menu_active, menu_anchored;
+-    unsigned submitted;
++    bool blank_eyes, last_eyes_blank;
++    unsigned submitted, reused_blank_eyes;
+     Uint64 ready_deadline, render_begin;
++    perf_trace *profile;
+     XrTime period;
+     unsigned perf_count, late_frames, render_histogram[PERF_BUCKETS];
+ };
+@@ -57,6 +104,7 @@ mw2_xr_game *mw2_xr_new(void)
+         if (!SDL_GetHint(SDL_HINT_OPENXR_LIBRARY))
+             SDL_SetHint(SDL_HINT_OPENXR_LIBRARY, "libopenxr_loader.so.1");
+         xr->smoke = getenv("MW2_VR_SMOKE") != NULL;
++        if (xr->smoke && getenv("MW2_VR_PERF_ONLY")) xr->profile = calloc(1, sizeof *xr->profile);
+     }
+     return xr;
+ }
+@@ -322,6 +370,12 @@ static XrPosef menu_pose(const mw2_xr_game *xr)
+     };
+ }
+ 
++bool mw2_xr_blank_eyes(mw2_xr_game *xr)
++{
++    xr->blank_eyes = true;
++    return xr->last_eyes_blank;
++}
++
+ void mw2_xr_menu(mw2_xr_game *xr, bool active)
+ {
+     if (active && (!xr->menu_active || !xr->menu_anchored)) {
+@@ -397,6 +451,23 @@ static bool end_frame(mw2_xr_game *xr, uint32_t count, const XrCompositionLayerB
+     return checked(xrEndFrame(xr->session, &end), "xrEndFrame");
+ }
+ 
++bool mw2_xr_profiling(const mw2_xr_game *xr)
++{
++    return xr && xr->profile;
++}
++
++void mw2_xr_encoded(mw2_xr_game *xr, uint64_t start, uint64_t elapsed, unsigned commands, size_t uploaded)
++{
++    perf_trace *trace = xr->profile;
++    trace->encode_at = start;
++    trace->encode = elapsed;
++    const XrTime age = xr->state.predictedDisplayTime - xr->start_time;
++    if (age >= 3000000000 && age <= 11000000000) {
++        trace->commands += commands;
++        trace->upload_bytes += uploaded;
++    }
++}
++
+ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+ {
+     if (xr->pending && !end_frame(xr, 0, NULL)) return -2;
+@@ -407,7 +478,11 @@ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+         SDL_Delay(10);
+         return 0;
+     }
++    xr->blank_eyes = false;
+     xr->state = (XrFrameState){.type = XR_TYPE_FRAME_STATE};
++    perf_trace *trace = xr->profile;
++    if (trace) trace->cpu_at = thread_time_ns();
++    const Uint64 wait_at = trace ? SDL_GetTicksNS() : 0;
+     if (!checked(xrWaitFrame(xr->session, NULL, &xr->state), "xrWaitFrame")) return -2;
+     const XrResult begun = xrBeginFrame(xr->session, NULL);
+     if (begun != XR_FRAME_DISCARDED && !checked(begun, "xrBeginFrame")) return -2;
+@@ -418,6 +493,14 @@ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+         fprintf(stderr, "[openxr] predicted display period %.3f ms\n", (double)xr->period * 1e-6);
+     }
+     xr->render_begin = SDL_GetTicksNS();
++    if (trace) {
++        trace->wait = xr->render_begin - wait_at;
++        trace->encode_at = xr->render_begin;
++        trace->encode = 0;
++        const XrDuration period = xr->state.predictedDisplayPeriod;
++        if (period > 0 && (!trace->nominal_period || period < trace->nominal_period))
++            trace->nominal_period = period;
++    }
+     if (!xr->start_time) xr->start_time = now;
+     const double elapsed = (double)(now - xr->start_time) * 1e-9;
+     if (xr->smoke && elapsed > 12.0) return -1;
+@@ -512,13 +595,27 @@ bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUCommandBuffer *commands, SDL_GPUTextu
+     const XrCompositionLayerBaseHeader *layers[] = {
+         (const XrCompositionLayerBaseHeader *)&projection, (const XrCompositionLayerBaseHeader *)&hud
+     };
++    perf_trace *trace = xr->profile;
++    const Uint64 acquire_at = trace ? SDL_GetTicksNS() : 0;
++    Uint64 submit_at = 0;
+     const XrSwapchainImageAcquireInfo acquire = {.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+     const XrSwapchainImageWaitInfo wait = {.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, .timeout = XR_INFINITE_DURATION};
+     const XrSwapchainImageReleaseInfo release = {.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
++    for (int i = 0; i < MW2_XR_EYES; ++i) {
++        const surface *target = &xr->targets[i];
++        eyes[i] = (XrCompositionLayerProjectionView){
++            .type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, .pose = xr->views[i].pose, .fov = xr->views[i].fov,
++            .subImage = {target->handle, target->rect, 0}
++        };
++    }
++    /* OpenXR samples the most recently released image. Keep the two black
++     * images in their swapchains while the menu quad continues to update. */
++    const bool reuse = xr->blank_eyes && xr->last_eyes_blank;
++    const int first = reuse ? MW2_XR_HUD : 0;
+     uint32_t indices[MW2_XR_SURFACES];
+-    int available = 0;
++    int available = first;
+     bool ok = true;
+-    for (int i = 0; i < MW2_XR_SURFACES; ++i) {
++    for (int i = first; i < MW2_XR_SURFACES; ++i) {
+         const surface *target = &xr->targets[i];
+         if (!surfaces[i] ||
+             !checked(xrAcquireSwapchainImage(target->handle, &acquire, &indices[i]), "xrAcquireSwapchainImage") ||
+@@ -527,14 +624,10 @@ bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUCommandBuffer *commands, SDL_GPUTextu
+             break;
+         }
+         ++available;
+-        if (i < MW2_XR_EYES) eyes[i] = (XrCompositionLayerProjectionView){
+-            .type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, .pose = xr->views[i].pose, .fov = xr->views[i].fov,
+-            .subImage = {target->handle, target->rect, 0}
+-        };
+     }
+     if (ok) {
+         SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(commands);
+-        for (int i = 0; i < MW2_XR_SURFACES; ++i) {
++        for (int i = first; i < MW2_XR_SURFACES; ++i) {
+             const surface *target = &xr->targets[i];
+             const SDL_GPUTextureLocation src = {.texture = surfaces[i]};
+             const SDL_GPUTextureLocation dst = {.texture = target->images[indices[i]]};
+@@ -546,13 +639,33 @@ bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUCommandBuffer *commands, SDL_GPUTextu
+         /* Submit rendering and copies on the Vulkan queue owned by this XR session.
+          * The runtime synchronizes its reads after this submission, per XR_KHR_vulkan_enable2.
+          * All queue submissions and release/end calls stay on this thread. */
++        if (trace) submit_at = SDL_GetTicksNS();
+         ok = SDL_SubmitGPUCommandBuffer(commands);
+         if (!ok) fprintf(stderr, "[openxr] submit eye copies: %s\n", SDL_GetError());
+     } else SDL_CancelGPUCommandBuffer(commands);
+-    for (int i = 0; i < available; ++i)
++    const Uint64 release_at = trace ? SDL_GetTicksNS() : 0;
++    for (int i = first; i < available; ++i)
+         if (!checked(xrReleaseSwapchainImage(xr->targets[i].handle, &release), "xrReleaseSwapchainImage")) ok = false;
+     if (!end_frame(xr, ok ? 2 : 0, ok ? layers : NULL) || !ok) return false;
+     ++xr->submitted;
++    xr->last_eyes_blank = xr->blank_eyes;
++    if (reuse) ++xr->reused_blank_eyes;
++    if (trace) {
++        const XrTime now = xr->state.predictedDisplayTime, age = now - xr->start_time;
++        if (age >= 3000000000 && age <= 11000000000 && trace->count < PERF_SAMPLES) {
++            const unsigned i = trace->count++;
++            if (!i) trace->first = now;
++            trace->last = now;
++            trace->samples[PERF_WAIT][i] = trace->wait;
++            trace->samples[PERF_RECORD][i] = trace->encode_at - xr->render_begin;
++            trace->samples[PERF_ENCODE][i] = trace->encode;
++            trace->samples[PERF_IMAGES][i] = submit_at - acquire_at;
++            trace->samples[PERF_SUBMIT][i] = release_at - submit_at;
++            trace->samples[PERF_RELEASE][i] = SDL_GetTicksNS() - release_at;
++            const Uint64 cpu = thread_time_ns();
++            trace->samples[PERF_THREAD][i] = cpu > trace->cpu_at ? cpu - trace->cpu_at : 0;
++        }
++    }
+     if (xr->smoke) {
+         const XrTime age = xr->state.predictedDisplayTime - xr->start_time;
+         /* Exclude admission and readback frames from the work-time distribution. */
+@@ -576,6 +689,9 @@ void mw2_xr_stop(mw2_xr_game *xr)
+     if (!xr) return;
+     if (xr->pending) end_frame(xr, 0, NULL);
+     if (xr->gpu) SDL_WaitForGPUIdle(xr->gpu);
++    print_profile(xr->profile);
++    if (xr->smoke && xr->reused_blank_eyes)
++        fprintf(stderr, "[vr-perf] reused black eye images on %u frames\n", xr->reused_blank_eyes);
+     if (xr->perf_count) {
+         unsigned coverage = 0;
+         for (unsigned i = 0; i < PERF_BUCKETS; ++i) {
+@@ -606,5 +722,6 @@ void mw2_xr_free(mw2_xr_game *xr)
+     if (!xr) return;
+     /* Successful creation hands ownership of the instance to the application. */
+     if (xr->gpu && xr->instance) xrDestroyInstance(xr->instance);
++    free(xr->profile);
+     free(xr);
+ }
+diff --git a/src/xr_game.h b/src/xr_game.h
+index e19b09d..dfede2a 100644
+--- a/src/xr_game.h
++++ b/src/xr_game.h
+@@ -2,6 +2,7 @@
+ #define MW2_XR_GAME_H
+ 
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ enum { MW2_XR_EYES = 2, MW2_XR_HUD = 2, MW2_XR_SURFACES = 3 };
+@@ -44,7 +45,10 @@ bool mw2_xr_start(mw2_xr_game *xr, struct SDL_GPUDevice *gpu);
+ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame);  /* -2 error, -1 exit, 0 idle, 1 render */
+ bool mw2_xr_submit(mw2_xr_game *xr, struct SDL_GPUCommandBuffer *commands,
+                    struct SDL_GPUTexture *const surfaces[MW2_XR_SURFACES]);
++bool mw2_xr_profiling(const mw2_xr_game *xr);
++void mw2_xr_encoded(mw2_xr_game *xr, uint64_t start, uint64_t elapsed, unsigned commands, size_t uploaded);
+ void mw2_xr_menu(mw2_xr_game *xr, bool active);
++bool mw2_xr_blank_eyes(mw2_xr_game *xr);
+ void mw2_xr_stop(mw2_xr_game *xr);  /* release session and its textures before GPU device */
+ void mw2_xr_free(mw2_xr_game *xr);
+ 
+diff --git a/tools/glview.c b/tools/glview.c
+index 7bbbce8..a835c6a 100644
+--- a/tools/glview.c
++++ b/tools/glview.c
+@@ -9252,13 +9252,7 @@ static void vr_menu_picture(bool loading)
+     const int w = MW2_XR_HUD_WIDTH, h = MW2_XR_HUD_HEIGHT;
+     rb_xr_menu(true);
+     rb_frame(w, h);
+-    for (int i = 0; i < MW2_XR_EYES; ++i) {
+-        const mw2_vr_eye *eye = &g_vr_frame.eyes[i];
+-        rb_xr_target(i, eye->width, eye->height);
+-        rb_viewport(0, 0, eye->width, eye->height);
+-        rb_scissor(0,0,0,0,0);
+-        rb_clear(black, 1, 1);
+-    }
++    rb_xr_blank_eyes(&g_vr_frame);
+     rb_target(0);
+     rb_viewport(0,0,w,h);
+     rb_scissor(0,0,0,0,0);

@@ -1,0 +1,1555 @@
+From 2b8fb5e34914a852d3da08e253236e4d58f80563 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Fri, 11 Dec 2026 16:20:43 +0900
+Subject: [PATCH 2/5] Run the DOS cockpit in OpenXR on Steam Frame
+
+---
+ Makefile                   |  11 +-
+ docs/STEAM_FRAME.md        |  52 ++--
+ docs/VR_ARCHITECTURE.md    |  29 +--
+ scripts/launch_frame_vr.sh |  56 ++++
+ src/glr.c                  |  66 ++++-
+ src/glr.h                  |  11 +
+ src/rb.h                   |   5 +
+ src/rb_gpu.c               |  81 +++++-
+ src/xr_game.c              | 521 +++++++++++++++++++++++++++++++++++++
+ src/xr_game.h              |  47 ++++
+ tools/glview.c             | 254 +++++++++++++++++-
+ 11 files changed, 1078 insertions(+), 55 deletions(-)
+ create mode 100755 scripts/launch_frame_vr.sh
+ create mode 100644 src/xr_game.c
+ create mode 100644 src/xr_game.h
+
+diff --git a/Makefile b/Makefile
+index c659fdf..ab7c36a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -118,7 +118,7 @@ GLBIN   = glshot glview mw2shell
+ all: $(BIN)
+ 
+ # Rebuild the programs when switching between development and release flags.
+-MW2_BUILD_MODE = $(if $(filter 1,$(MW2_RELEASE)),release,development)
++MW2_BUILD_MODE = $(if $(filter 1,$(MW2_RELEASE)),release,development)$(if $(filter 1,$(XR)),-xr)
+ build/.mw2-build-mode: force-build-mode
+ 	@mkdir -p build
+ 	@if test "$$(cat $@ 2>/dev/null)" != "$(MW2_BUILD_MODE)"; then printf '%s\n' "$(MW2_BUILD_MODE)" > $@; fi
+@@ -176,6 +176,15 @@ else
+   OPENXR_LIBS ?= $(shell $(PKG_CONFIG) --libs openxr 2>/dev/null)
+ endif
+ 
++ifeq ($(XR),1)
++ifeq ($(RB),gl12)
++  $(error XR=1 requires the SDL_GPU renderer)
++endif
++  override CFLAGS += -DMW2_OPENXR $(OPENXR_CFLAGS)
++  GL3D_SRC += src/xr_game.c
++  RB_LIBS += $(OPENXR_LIBS)
++endif
++
+ .PHONY: xr-probe
+ xr-probe: tools/mw2_xr_probe.c
+ 	$(SDL3_CHECK)
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 46c9894..1108ff1 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -1,34 +1,46 @@
+ # Steam Frame
+ 
+-The port targets Linux ARM64 in Steam Linux Runtime 4. The existing renderer already sends real geometry through SDL_GPU and Vulkan. The desktop build and the headset probe have separate build targets.
++The mission build runs natively on the Frame through Steam Linux Runtime 4. It opens the DOS cockpit in OpenXR and starts CYANSCN1 by default. Pass another DOS scene name as the launcher's first argument.
+ 
+-## Game data
++## Game Data
+ 
+-Use the DOS release's installed files and CD data as described in [Game folder setup](../FOLDER_SETUP.md). The disc and install copies of MW2.PRJ used for bring-up each passed prjtool verification with 7,073 records. Keep the disc image and installed files outside the source tree and packages.
++Use the DOS installation and original CD as described in [Game Folder Setup](../FOLDER_SETUP.md). Place both folders under `XDG_DATA_HOME/mw2-frame-vr/game`, or `~/.local/share/mw2-frame-vr/game` if XDG_DATA_HOME is unset. The launcher expects `install/MW2.PRJ` and `cd/MECH2/MW2.PRJ`. A matching BIN/CUE pair in `cd/` plays the original CD soundtrack. Keep the game data in the private data directory.
+ 
+-## Build the OpenXR probe
++## Frame Controls
+ 
+-The probe uses SDL's SDL_CreateGPUXRSession and SDL_CreateGPUXRSwapchain APIs. Build SDL with SDL_GPU_OPENXR enabled. The tested SDL revision is [4578269dbafe](https://github.com/libsdl-org/SDL/tree/4578269dbafef4b8bad41f42297d8516e5d1b223). The loader is [OpenXR-SDK 1.1.63](https://github.com/KhronosGroup/OpenXR-SDK/tree/f2448a8797c85814aa892efc1ab8707900fbcc78).
++| Control | Flight |
++| --- | --- |
++| Left Stick | Steer and set forward or reverse throttle |
++| Right Stick | Twist the torso and aim up or down |
++| Right Trigger / Left Trigger | Fire selected weapon / selected weapon group |
++| A | Jump jets on equipped mechs |
++| X / Y | Cycle weapon / next target |
++| Right Bumper / Left Bumper | Inspect target / cycle weapon group |
++| D-Pad Left / Right / Up | Previous target / next nav point / objectives |
++| Right Menu | Open or close the mission menu |
++| Left View | Hold for one second to recenter the seated view |
+ 
+-On Ubuntu or Ubuntu under WSL2, configure both dependencies for Linux with aarch64-linux-gnu-gcc and aarch64-linux-gnu-g++. Install them into the same prefix with CMAKE_INSTALL_LIBDIR=lib. The probe can use SDL's offscreen driver with X11, Wayland and libudev disabled. OpenXR-SDK was built with BUILD_TESTS=OFF, BUILD_API_LAYERS=OFF and PRESENTATION_BACKEND=wayland, using the host's Wayland headers.
++In the mission menu, D-pad navigates, A accepts, and B or a short press of View goes back.
+ 
+-    make xr-probe CC=aarch64-linux-gnu-gcc SDL3_DIR="$prefix" OPENXR_DIR="$prefix"       SDL3_CFLAGS="-I$prefix/include" SDL3_LIBS="-L$prefix/lib -lSDL3"
+-    cp -L "$prefix/lib/libSDL3.so.0" "$prefix/lib/libopenxr_loader.so.1" build/
++## Build
+ 
+-Run build/mw2_xr_probe on the Frame with SDL_VIDEODRIVER=offscreen. The diagnostic clears each eye a different colour, reads one pixel per eye from the first pair of images and submits three stereo projection frames. It reads the active OpenXR runtime and needs no game files.
++Build SDL at [4578269dbafe](https://github.com/libsdl-org/SDL/tree/4578269dbafef4b8bad41f42297d8516e5d1b223) with `SDL_GPU_OPENXR=ON`, and the loader from [OpenXR-SDK 1.1.63](https://github.com/KhronosGroup/OpenXR-SDK/tree/f2448a8797c85814aa892efc1ab8707900fbcc78). On Ubuntu or WSL2 cross-compile both with `aarch64-linux-gnu-gcc` and `aarch64-linux-gnu-g++` and set `CMAKE_INSTALL_LIBDIR=lib` in a shared prefix. The offscreen SDL build can disable X11, Wayland and libudev. The OpenXR loader was built with `BUILD_TESTS=OFF`, `BUILD_API_LAYERS=OFF` and `PRESENTATION_BACKEND=wayland`, using the host's Wayland headers.
+ 
+-## Verification
++    make glview XR=1 CC=aarch64-linux-gnu-gcc SDL3_DIR="$prefix" OPENXR_DIR="$prefix" SDL3_LIBS="-L$prefix/lib -lSDL3"
++    mkdir -p package
++    install -m755 glview package/mw2-frame-vr
++    install -m755 scripts/launch_frame_vr.sh package/launch_frame_vr.sh
++    cp -L "$prefix/lib/libSDL3.so.0" "$prefix/lib/libopenxr_loader.so.1" package/
++    cp LICENSE package/
+ 
+-| Date | Check | Evidence |
+-| --- | --- | --- |
+-| 2026-12-11 | DOS data and shell | Both copies of MW2.PRJ passed all 7,073 records. The Linux x86-64 application rendered the 640 × 480 clan-selection screen. The game-folder, input-map and cockpit configuration checks passed. |
+-| 2026-12-11 | Native ARM64 Vulkan baseline | The DOS cockpit ran CYANSCN1 on the Frame's Turnip Adreno 750 with the simulator advancing to 3.03 s. Its 640 × 480 capture showed the world, cockpit and HUD. |
+-| 2026-12-11 | OpenXR binding and stereo submission | SteamVR exposed XR_KHR_vulkan_enable2 and accepted three projection frames. The two 1728 × 1728 RGBA8 sRGB swapchains each provided three images. GPU readback gave red in the left eye and blue in the right. |
++Add the SDL and OpenXR licenses from the dependency checkouts. The Steam devkit shortcut points at `launch_frame_vr.sh` with the native `SteamLinuxRuntime_4-arm64` compatibility tool. The launcher writes `launch.log` in the private data directory. Use `make xr-probe` with the same compiler and prefix to check the binding without game data.
+ 
+-The flat check used the development glview target and the following command in an isolated directory with the ARM64 SDL library and a copy of the DOS MW2.PRJ.
++## Verification
+ 
+-    SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy LD_LIBRARY_PATH=. \
+-      MW2_SIZE=640x480 MW2_GPU=vulkan MW2_AUTOPILOT=3,0,0,0,flat.ppm,1 \
+-      MW2_STATE_DUMP=1,2 ./glview MW2.PRJ MW2.PRJ dos @ CYANSCN1
++| Check | Evidence |
++| --- | --- |
++| DOS data and shell | The disc and install PRJs passed all 7,073 records each. The Linux x86-64 shell rendered the 640 × 480 clan-selection screen. |
++| Standalone device probe | SteamVR accepted three projections with 1728 × 1728 RGBA8 sRGB eye images. Pixel readback confirmed different colors for the eyes. |
++| Steam-launched cockpit | CYANSCN1 loaded from the DOS backup. SteamVR accepted the Frame controller bindings and reported the active Frame profile. Both 1728 × 1728 eyes rendered the world and cockpit at three headings. The unattended run submitted 853 stereo frames over 12.00 s of OpenXR display time. Scripted input moved the mech and fired a shot through the flight input path. |
+ 
+-Steam-launched input, save persistence, and stereo gameplay are pending.
++For an unattended check, create the one-shot `smoke` file under the private data directory before starting the title through Steam. The script consumes it at launch. The diagnostic renders for 12 seconds, injects a short drive and firing sequence, and writes eye and HUD captures under `smoke-captures/`. It leaves the production save files as they were. Physical controller response needs a wearer check.
+diff --git a/docs/VR_ARCHITECTURE.md b/docs/VR_ARCHITECTURE.md
+index a41a2f4..feba5f4 100644
+--- a/docs/VR_ARCHITECTURE.md
++++ b/docs/VR_ARCHITECTURE.md
+@@ -1,23 +1,16 @@
+-# VR architecture
++# VR Architecture
+ 
+-I’m starting with a seated cockpit. The mech’s torso and weapon aim stay with the game’s existing controls and the headset controls where the pilot looks. Game positions are in centimetres, so the initial world scale is 100 game units per metre.
++The initial VR build starts in the DOS cockpit. The mech's torso and aim stay on the game controls, and headset tracking controls where the pilot looks. Positions use 100 game centimetres per metre. The seat uses the original model's eye attachment and a yaw-only anchor. Head translation is limited to 35 cm, and the cockpit camera skips the landing jolt. Initial recentering follows stable OpenXR focus. Hold View to recenter the seat.
+ 
+-The shell in tools/mw2shell.c launches the simulator in tools/glview.c. The flight loop samples input, advances the simulation through msim_step, prepares the scene and calls rb_present. The desktop simulation receives elapsed milliseconds with fractional carry. The diagnostic autopilot uses a fixed 30 Hz clock. In VR, derive the scheduler clock from OpenXR predicted display time and prepare shared simulation and scene state once before drawing the eyes.
++The launcher starts the flight loop in `tools/glview.c`. Each display frame takes its time from OpenXR. The existing DOS 30 Hz accumulator advances the simulation once for the pair of eye passes. Geometry, animation, and shared effects are prepared before the eye draws. The SDL_GPU Vulkan backend copies the finished eye and HUD images into the OpenXR swapchains and waits once before releasing them. Off-head standby stops simulation. Focus loss clears input and requires a return to neutral.
+ 
+-src/glr.c builds the flat view and a symmetric perspective projection. The free camera reads the game’s eye node and converts forward +Z to renderer -Z. Give each eye a view composed from the same mech anchor and its own runtime pose, and build its projection from the four runtime field-of-view angles. The SDL_GPU backend in src/rb_gpu.c records render targets, uploads and draw commands. Its offscreen colour and depth targets are the starting point for the two eye passes.
+-
+-| Draw | VR placement |
++| Draw | VR Placement |
+ | --- | --- |
+-| Terrain, models, and cockpit representation 4 | Geometry in each eye. Anchor cockpit geometry to the mech and use a near plane suitable for its instruments and struts. |
+-| Sky, horizon and ground fills | Use the matching eye projection. Remove translation from the distant sky view. |
+-| Smoke, particles, billboards and tracers | Update effects once, then draw them at world depth. Keep billboard up aligned to world up. |
+-| Radar, throttle, heat, damage, and selected weapon | Render instruments without head roll. Keep overlapping instruments and cockpit geometry in consistent depth order. |
+-| Aim marks and target brackets | Keep the existing weapon and target rays. Compute marker placement for each eye from their world positions. |
+-| Inset cameras and satellite views | Draw to a separate instrument surface. |
+-| Clan shell, pause menus, briefings and movies | Keep the existing 2D output on a stable panel with controller navigation. |
+-| Damage flash and transitions | Compose once per display frame. Use an XR fade for transitions. |
+-| DOS indexed raster and CRT effects | Treat as separate renderer paths. The DOS pixel projection needs its own stereo validation. |
+-
+-Frame controls should feed the existing input mapper in tools/inputmap.h. The flat application opens an SDL joystick and uses configured axes, buttons and hats. Confirm the Frame's physical bindings from a Steam launch and keep head motion independent of torso twist.
++| Terrain, models, and cockpit representation 4 | The original geometry is rendered per eye with the runtime frustum and a cockpit-scale near plane. Both eyes use the same cockpit polygon order. |
++| Sky and ground fills | The DOS horizon uses rays from each eye's frustum and basis. |
++| Smoke and weapon effects | The game advances effects once. Eye passes draw them at world depth and billboard up stays aligned to world up. |
++| Instruments, targeting, and pause menu | The HUD is drawn once into a transparent seated panel. Its targeting projection matches the panel's field of view. |
++| Inset cameras and satellite view | The existing instrument views render into the panel. |
++| Clan shell and briefings | The current launcher enters a configured mission directly. Campaign navigation stays in the desktop shell. |
+ 
+-See [Steam Frame](STEAM_FRAME.md) for the tested native baseline and OpenXR probe. The game renderer, stereo camera, menus and controller routing are separate from the probe.
+\ No newline at end of file
++`src/xr_game.c` owns device, session, action set, swapchain and frame lifetime. Controller actions go through the simulator's named controls and analog inputs. The desktop build omits XR with `XR` off. See [Steam Frame](STEAM_FRAME.md) for build and device evidence.
+diff --git a/scripts/launch_frame_vr.sh b/scripts/launch_frame_vr.sh
+new file mode 100755
+index 0000000..928cd98
+--- /dev/null
++++ b/scripts/launch_frame_vr.sh
+@@ -0,0 +1,56 @@
++#!/usr/bin/env bash
++set -euo pipefail
++umask 077
++
++# Resolve script directory
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$SCRIPT_DIR"
++
++# Define paths
++APP_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mw2-frame-vr"
++GAME_DATA_DIR="$APP_DATA_DIR/game"
++LOG_FILE="$APP_DATA_DIR/launch.log"
++BINARY="$SCRIPT_DIR/mw2-frame-vr"
++LOADER="$SCRIPT_DIR/libopenxr_loader.so.1"
++
++# Environment setup
++export MW2_INSTALL_DIR="$GAME_DATA_DIR/install"
++export MW2_CD_DIR="$GAME_DATA_DIR/cd"
++export MW2_MUSIC_DIR="$GAME_DATA_DIR/cd"
++export SDL_VIDEODRIVER="offscreen"
++export SDL_OPENXR_LIBRARY="$LOADER"
++export MW2_VR=1
++export MW2_CONFIG="$APP_DATA_DIR/mw2port.cfg"
++export LD_LIBRARY_PATH="$SCRIPT_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
++
++# Validate required project files
++if [[ ! -f "$MW2_INSTALL_DIR/MW2.PRJ" ]]; then
++    echo "Error: Missing required project file: $MW2_INSTALL_DIR/MW2.PRJ" >&2
++    exit 1
++fi
++
++if [[ ! -f "$MW2_CD_DIR/MECH2/MW2.PRJ" ]]; then
++    echo "Error: Missing required project file: $MW2_CD_DIR/MECH2/MW2.PRJ" >&2
++    exit 1
++fi
++
++# Handle scene argument
++scene="${1:-CYANSCN1}"
++if [[ ! "$scene" =~ ^[a-zA-Z0-9_]{1,16}$ ]]; then
++    echo "Error: Invalid scene name '$scene'. Only ASCII alphanumeric/underscore allowed, max 16 chars." >&2
++    exit 1
++fi
++
++# Smoke test logic
++SMOKE_FILE="$APP_DATA_DIR/smoke"
++if [[ -f "$SMOKE_FILE" ]]; then
++    rm -- "$SMOKE_FILE"
++    mkdir -p "$APP_DATA_DIR/smoke-captures"
++    cd "$APP_DATA_DIR/smoke-captures"
++    export MW2_VR_SMOKE=1
++else
++    unset MW2_VR_SMOKE
++fi
++
++exec >"$LOG_FILE" 2>&1
++exec "$BINARY" "$MW2_INSTALL_DIR/MW2.PRJ" "$MW2_INSTALL_DIR/MW2.PRJ" dos @ "$scene"
+diff --git a/src/glr.c b/src/glr.c
+index 3455e26..e1ff03a 100644
+--- a/src/glr.c
++++ b/src/glr.c
+@@ -2135,6 +2135,19 @@ void glr_dos_target_setup(glr_dos_target_camera *c, const float eye[3], float ya
+     dos_scale_rows(c->rows, 0x20000, (uint32_t)(c->cx > 0 ? c->cx : 1), 0xffff, c->shift);
+ }
+ 
++#ifdef MW2_OPENXR
++void glr_dos_vr_hud(glr *r, const float eye[3], float yaw, float vfov, int w, int h)
++{
++    const uint32_t zoom = dos_zoom16((float)h / ((float)w * tanf(vfov * 3.14159265f / 360.f)));
++    const uint32_t half_width = (uint32_t)w / 2u;
++    dos_cam_rows(yaw, 0.f, r->dos_R);
++    dos_scale_rows(r->dos_R, zoom, half_width, 0xffff, r->dos_sh);
++    r->dos_zhw = (uint32_t)((uint64_t)zoom * half_width);
++    r->dos_eye[0] = eye[0]; r->dos_eye[1] = eye[1]; r->dos_eye[2] = -eye[2];
++    r->dos_vw = w; r->dos_vh = h; r->dos_ok = r->dos;
++}
++#endif
++
+ int glr_dos_target_project(const glr_dos_target_camera *c, const float p[3], int *x, int *y, int *depth)
+ {
+     int64_t d[3], v[3];
+@@ -2848,7 +2861,16 @@ static void draw_view(glr *r, const glr_view *v, int x0, int y0, int w, int h, i
+         r->center[2] = eye[2] - flat * cosf(ly) * 1000.0f;
+         dist = 1200.0f; /* near plane = dist * 0.05 = 60 cm: the cockpit shell right at the eye isn't drawn (ASSUMED) */
+     }
+-    const int dos_original_raster = r->dos && primary && w <= 1024 && h <= 768;
++#ifdef MW2_OPENXR
++    const glr_vr_camera *vr = v->vr_camera;
++    if (vr) {
++        memcpy(eye, vr->eye, sizeof eye);
++        for (int i = 0; i < 3; ++i) r->center[i] = eye[i] - vr->basis[2][i] * 1000.f;
++    }
++#else
++    const int vr = 0;
++#endif
++    const int dos_original_raster = !vr && r->dos && primary && w <= 1024 && h <= 768;
+     const int dos_vga = dos_original_raster && w == 320 && h == 200;
+     const float far_plane = (r->env_has[0] || v->extended_view) ? 2.0e6f : dist * 4.0f + r->radius * 2.0f;
+     int dos_near = v->dos_near;
+@@ -2867,6 +2889,21 @@ static void draw_view(glr *r, const glr_view *v, int x0, int y0, int w, int h, i
+         proj[0] = 1.0f / hw; proj[5] = 1.0f / hh; proj[10] = -2.0f / (zf - zn); proj[14] = -(zf + zn) / (zf - zn); proj[15] = 1.0f;
+     }
+     look_at(view, eye, r->center, ly);
++#ifdef MW2_OPENXR
++    if (vr) {
++        const float l = vr->tangents[0], rgt = vr->tangents[1], b = vr->tangents[2], t = vr->tangents[3];
++        proj[0] = 2.f / (rgt - l);
++        proj[5] = 2.f / (t - b);
++        proj[8] = (rgt + l) / (rgt - l);
++        proj[9] = (t + b) / (t - b);
++        perspective_depth(proj, 8.f, far_plane);
++        for (int i = 0; i < 3; ++i) {
++            const float *axis = vr->basis[i];
++            for (int j = 0; j < 3; ++j) view[j*4 + i] = axis[j];
++            view[12 + i] = -(axis[0]*eye[0] + axis[1]*eye[1] + axis[2]*eye[2]);
++        }
++    }
++#endif
+     mat_mul(mvp, proj, view);
+ 
+     ll = sqrtf(v->light[0] * v->light[0] + v->light[1] * v->light[1] + v->light[2] * v->light[2]);
+@@ -3009,9 +3046,16 @@ static void draw_view(glr *r, const glr_view *v, int x0, int y0, int w, int h, i
+             const int sky_width = v->dos_screen_width > 0 ? v->dos_screen_width : w;
+             r->F.u_hz_band = v->dos_band * (float)sky_width / 320.0f;
+             U2(r->F.u_hz_x, (float)x0, (float)(x0 + w));
+-            r->F.u_hz_smooth = v->dos_sky_smooth;
++            if (vr) {
++                const float hw = (float)w * .5f, hh = (float)h * .5f;
++                U3(r->F.u_hz_r, view[0], view[4], view[8]);
++                U3(r->F.u_hz_u, view[1], view[5], view[9]);
++                U3(r->F.u_hz_f, -view[2], -view[6], -view[10]);
++                U4(r->F.u_hz_c, (float)x0 + hw*(1.f-proj[8]), (float)y0 + hh*(1.f-proj[9]), hw*proj[0], hh*proj[5]);
++            }
++            r->F.u_hz_smooth = v->dos_sky_smooth || vr;
+             r->D.u_horizon = 1;
+-            if (!v->dos_sky_smooth && v->ortho_w <= 0) {
++            if (!vr && !v->dos_sky_smooth && v->ortho_w <= 0) {
+                 /* 0x14950 converts the authored height to a 16.16 fraction of 319.
+                  * The raster uses that fraction of the full screen's last column, rounded. */
+                 const int64_t band_fraction = llround((double)v->dos_band * 65536.0) / 319;
+@@ -3206,7 +3250,7 @@ static void draw_view(glr *r, const glr_view *v, int x0, int y0, int w, int h, i
+ #if !defined(MW2_RB_GL12)
+         /* Above the original resolutions, Native uses hardware coverage and
+          * palette interpolation for the cockpit and clipped scene polygons. */
+-        if (r->F.u_dos && (r->dos_gouraud == GLR_DOS_GOURAUD_INTERPOLATED ||
++        if (r->F.u_dos && (vr || r->dos_gouraud == GLR_DOS_GOURAUD_INTERPOLATED ||
+                            (r->dos_gouraud == GLR_DOS_GOURAUD_NATIVE && (w > 1024 || h > 768))))
+             r->F.u_dos = 2;
+ #endif
+@@ -3216,7 +3260,7 @@ static void draw_view(glr *r, const glr_view *v, int x0, int y0, int w, int h, i
+         r->F.u_dos_amb = v->point_light ? v->dos_amb - 10.0f : v->dos_amb;
+         r->F.u_dos_fogdist = v->dos_fogdist;
+         r->F.u_dos_dir = v->point_light ? 0 : v->dos_dir;
+-        r->F.u_dos_smooth = v->dos_sky_smooth;   /* the port's dos_shading=smooth */
++        r->F.u_dos_smooth = v->dos_sky_smooth || vr;
+         {   /* the projection's integers (MW2.EXE 0x3ef30): zoom 16.16 (from the x focal; clamped 0x8000..0x100000) x the
+              * half width, normalised to a 16-bit mantissa (top bit 15) and a shift (top bit - 13). The vertical scale
+              * also applies the pixel aspect, 0xffff in SVGA and 0xd555 in the 320 x 200 VGA mode. */
+@@ -3224,7 +3268,7 @@ static void draw_view(glr *r, const glr_view *v, int x0, int y0, int w, int h, i
+             int sh2[2], k3, c3;
+             int64_t R[3][3];
+             if (hw < 1) hw = 1;
+-            if (v->free_cam) dos_cam_rows(v->look_yaw, v->look_pitch, R);
++            if (!vr && v->free_cam) dos_cam_rows(v->look_yaw, v->look_pitch, R);
+             else for (c3 = 0; c3 < 3; c3++) {   /* (other cameras: the view's rows, game coordinates) */
+                 R[0][c3] = (int64_t)llrint((c3 == 2 ? -view[8] : view[c3 * 4]) * 536870912.0);
+                 R[1][c3] = (int64_t)llrint((c3 == 2 ? -view[9] : view[c3 * 4 + 1]) * 536870912.0);
+@@ -3260,7 +3304,11 @@ static void draw_view(glr *r, const glr_view *v, int x0, int y0, int w, int h, i
+             }
+             if (r->pit_n > 0) {   /* the cockpit set's draw order */
+                 int rk[GLR_PIT_MAX];
+-                dos_pit_ranks(r, (const int64_t (*)[3])R, eye, w, h, sh2, cockpit_depth_mode, rk);
++                if (vr) {
++                    /* Keep the cockpit's overlapping parts in the same order in both eyes.
++                     * Floating-point clipping handles faces that cross the eye. */
++                    for (k3 = 0; k3 < r->pit_n; ++k3) rk[k3] = k3;
++                } else dos_pit_ranks(r, (const int64_t (*)[3])R, eye, w, h, sh2, cockpit_depth_mode, rk);
+                 for (k3 = 0; k3 < r->pit_n; k3++) {
+                     r->F.u_pit_rank4[k3 >> 2][k3 & 3] = rk[k3];
+                     if (r->F.u_dos != 0 && rk[k3] >= 0) {
+@@ -3579,6 +3627,10 @@ static void draw_view(glr *r, const glr_view *v, int x0, int y0, int w, int h, i
+         const int dos_points = dos_original_raster && !v->wire && v->ortho_w <= 0;
+         unsigned char visible[GLR_MAX_SPRITES];
+         float right[3] = {view[0], view[4], view[8]}, up[3] = {view[1], view[5], view[9]};
++        if (vr) {
++            right[0] = cosf(ly); right[1] = 0; right[2] = sinf(ly);
++            up[0] = up[2] = 0; up[1] = 1;
++        }
+         float *f = buf;
+         int k;
+         for (k = 0; k < r->spr_n; k++) {
+diff --git a/src/glr.h b/src/glr.h
+index 9cd164f..a09c05e 100644
+--- a/src/glr.h
++++ b/src/glr.h
+@@ -30,6 +30,14 @@
+ 
+ typedef struct glr glr;
+ 
++#ifdef MW2_OPENXR
++typedef struct {
++    float eye[3], basis[3][3];   /* renderer coordinates, right / up / back */
++    float tangents[4];           /* left / right / down / up */
++} glr_vr_camera;
++void glr_dos_vr_hud(glr *r, const float eye[3], float yaw, float vfov, int w, int h);
++#endif
++
+ typedef struct {
+     float yaw, pitch;        /* degrees, orbit around the mech */
+     float distance;          /* in mech radii; 0 = auto framing */
+@@ -48,6 +56,9 @@ typedef struct {
+     float ortho_w;           /* > 0: an orthographic view this wide (cm) - the satellite map */
+     int   free_cam;          /* 1: first-person camera at eye[] (game coords) looking along look_yaw/look_pitch */
+     float eye[3], look_yaw, look_pitch;
++#ifdef MW2_OPENXR
++    const glr_vr_camera *vr_camera;
++#endif
+     int   wire;              /* image enhancement: black background, polygons as lines (world red, actors blue) */
+     int   notex_world;       /* Combat Variables TERRAIN TEXTURES off: the world layer and the ground flat (engine render flag bit) */
+     int   notex_actors;      /* OBJECT TEXTURES off: mechs and objects flat-shaded in their palette colours */
+diff --git a/src/rb.h b/src/rb.h
+index 5e23580..352167e 100644
+--- a/src/rb.h
++++ b/src/rb.h
+@@ -83,6 +83,11 @@ void rb_read_rgb(int x, int y, int w, int h, unsigned char *rgb);
+ int  rb_prewarm_count(void);   /* the pipelines a mission makes, built ahead of it (behind the drop screen) */
+ void rb_prewarm(int i);
+ void rb_finish(void);                    /* run everything recorded and wait for the GPU */
++#ifdef MW2_OPENXR
++#include "xr_game.h"
++int rb_xr_begin(mw2_vr_frame *frame);
++void rb_xr_target(int eye, int w, int h);
++#endif
+ void rb_present(void);                   /* run the frame and show the window's picture */
+ 
+ /* state, as OpenGL's */
+diff --git a/src/rb_gpu.c b/src/rb_gpu.c
+index 9a78284..2e6b7f7 100644
+--- a/src/rb_gpu.c
++++ b/src/rb_gpu.c
+@@ -100,6 +100,11 @@ static int g_win_samples = 1, g_win_made, g_win_w, g_win_h;
+ /* the window's picture's format: on Vulkan the swapchain's (shown with a copy - a blit is a draw, 7 ms a frame at 1920 x
+  * 1080 in Mesa's software Vulkan), else RGBA8 (shown with a blit, the documented way on Direct3D 12 and Metal) */
+ static SDL_GPUTextureFormat g_win_fmt = COLOR_FMT;
++#ifdef MW2_OPENXR
++static mw2_xr_game *g_xr;
++static rb_tex g_eyes[MW2_XR_EYES];
++static bool g_xr_failed;
++#endif
+ static int g_rgb565_available;
+ static rpipe *g_pipes;
+ static int g_npipes, g_cappipes;
+@@ -308,19 +313,39 @@ int rb_init(SDL_Window *win, int pref, int samples, char *err, size_t errn)
+     const char *env = getenv("MW2_GPU");   /* tests / troubleshooting: d3d12 | vulkan */
+     if (env) pref = SDL_strcasecmp(env, "vulkan") == 0 ? RB_GPU_VULKAN : SDL_strcasecmp(env, "d3d12") == 0 ? RB_GPU_D3D12 : pref;
+     order_for(pref, order, &n);
++#ifdef MW2_OPENXR
++    if (getenv("MW2_VR")) {
++        g_xr = mw2_xr_new();
++        if (!g_xr) {
++            if (err && errn) SDL_snprintf(err, errn, "Could not allocate OpenXR state");
++            return -1;
++        }
++        order[0] = RB_GPU_VULKAN;
++        n = 1;
++        win = NULL;   /* SDL still supplies the offscreen video driver and events. */
++        samples = 1;
++        g_xr_failed = false;
++    }
++#endif
+     if (err && errn) err[0] = 0;
+     k = 0;
+ retry:
+     for (; k < n && !g_dev; k++) {
+         g_anisotropy = 1;
+         SDL_PropertiesID p = device_props(order[k], g_anisotropy);
+-        g_dev = SDL_CreateGPUDeviceWithProperties(p);
++#ifdef MW2_OPENXR
++        if (!g_xr || mw2_xr_device_props(g_xr, p))
++#endif
++            g_dev = SDL_CreateGPUDeviceWithProperties(p);
+         SDL_DestroyProperties(p);
+ #ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN
+         if (!g_dev && order[k] == RB_GPU_VULKAN) {
+             g_anisotropy = 0;
+             p = device_props(order[k], g_anisotropy);
+-            g_dev = SDL_CreateGPUDeviceWithProperties(p);
++#ifdef MW2_OPENXR
++            if (!g_xr || mw2_xr_device_props(g_xr, p))
++#endif
++                g_dev = SDL_CreateGPUDeviceWithProperties(p);
+             SDL_DestroyProperties(p);
+         }
+ #endif
+@@ -336,7 +361,13 @@ retry:
+         }
+         g_backend = order[k];
+     }
+-    if (!g_dev) return -1;
++    if (!g_dev) {
++#ifdef MW2_OPENXR
++        mw2_xr_free(g_xr);
++        g_xr = NULL;
++#endif
++        return -1;
++    }
+     g_win = win;
+     g_swapchain_failed = g_submit_failed = false;
+     g_fmt = g_backend == RB_GPU_D3D12 ? SDL_GPU_SHADERFORMAT_DXIL : g_backend == RB_GPU_VULKAN ? SDL_GPU_SHADERFORMAT_SPIRV : SDL_GPU_SHADERFORMAT_MSL;
+@@ -386,6 +417,13 @@ retry:
+         g_win_fmt = COLOR_FMT;
+         goto retry;
+     }
++#ifdef MW2_OPENXR
++    if (g_xr && !mw2_xr_start(g_xr, g_dev)) {
++        if (err && errn) SDL_snprintf(err, errn, "Could not start the OpenXR session");
++        rb_quit();
++        return -1;
++    }
++#endif
+     g_rgb565_available = SDL_GPUTextureSupportsFormat(g_dev, SDL_GPU_TEXTUREFORMAT_B5G6R5_UNORM,
+         SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+     if (MW2_DEVELOPMENT_LOGS) {
+@@ -401,6 +439,9 @@ void rb_quit(void)
+     int k;
+     if (!g_dev) return;
+     rb_finish();
++#ifdef MW2_OPENXR
++    mw2_xr_stop(g_xr);
++#endif
+     for (k = 1; k < g_ntex; k++) if (g_tex[k].live) { release_now(0, g_tex[k].t); release_now(0, g_tex[k].msaa); release_now(0, g_tex[k].depth); }
+     for (k = 1; k < g_nbuf; k++) if (g_buf[k].live) release_now(1, g_buf[k].b);
+     for (k = 0; k < g_npipes; k++) SDL_ReleaseGPUGraphicsPipeline(g_dev, g_pipes[k].p);
+@@ -411,6 +452,11 @@ void rb_quit(void)
+     if (g_down) SDL_ReleaseGPUTransferBuffer(g_dev, g_down);
+     if (g_win) SDL_ReleaseWindowFromGPUDevice(g_dev, g_win);
+     SDL_DestroyGPUDevice(g_dev);
++#ifdef MW2_OPENXR
++    mw2_xr_free(g_xr);
++    g_xr = NULL;
++    memset(g_eyes, 0, sizeof g_eyes);
++#endif
+     g_dev = NULL;
+     free(g_tex); free(g_buf); free(g_pipes); free(g_samps); free(g_cmd); free(g_pre); free(g_up); free(g_st); free(g_un); free(g_rel);
+     g_tex = NULL; g_buf = NULL; g_pipes = NULL; g_samps = NULL; g_cmd = NULL; g_pre = NULL; g_up = g_st = g_un = NULL; g_rel = NULL;
+@@ -512,6 +558,11 @@ static SDL_GPUGraphicsPipeline *pipeline(int prog, int has_depth, int samples, i
+         ctd.blend_state.src_color_blendfactor = sf; ctd.blend_state.dst_color_blendfactor = df; ctd.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+         /* glBlendFunc sets the alpha's factors alike (DST_COLOR reads the destination's alpha for it) */
+         ctd.blend_state.src_alpha_blendfactor = blend == RB_BLEND_MUL ? SDL_GPU_BLENDFACTOR_DST_ALPHA : sf;
++#ifdef MW2_OPENXR
++        /* The compositor's HUD layer expects premultiplied colour and coverage alpha. */
++        if (g_xr && prog == RB_PROG_HUD && blend == RB_BLEND_ALPHA)
++            ctd.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
++#endif
+         ctd.blend_state.dst_alpha_blendfactor = df; ctd.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+     }
+     if ((cmask & 15) != 15) { ctd.blend_state.enable_color_write_mask = true; ctd.blend_state.color_write_mask = (SDL_GPUColorComponentFlags)(cmask & 15); }
+@@ -1214,6 +1265,20 @@ void rb_finish(void)
+     if (f) { SDL_WaitForGPUFences(g_dev, true, &f, 1); SDL_ReleaseGPUFence(g_dev, f); }
+ }
+ 
++#ifdef MW2_OPENXR
++int rb_xr_begin(mw2_vr_frame *frame)
++{
++    return g_xr_failed ? -2 : mw2_xr_begin(g_xr, frame);
++}
++
++void rb_xr_target(int eye, int w, int h)
++{
++    if (!g_eyes[eye]) g_eyes[eye] = rb_target_new(w, h, 1);
++    rb_target(g_eyes[eye]);
++}
++
++#endif
++
+ void rb_present(void)
+ {
+     SDL_GPUCommandBuffer *cb;
+@@ -1231,6 +1296,16 @@ void rb_present(void)
+     }
+     cb = acquire();
+     exec_list(cb);
++#ifdef MW2_OPENXR
++    if (g_xr) {
++        SDL_GPUTexture *images[MW2_XR_SURFACES];
++        for (int i = 0; i < MW2_XR_EYES; ++i) images[i] = g_eyes[i] ? g_tex[g_eyes[i]].t : NULL;
++        images[MW2_XR_HUD] = g_win_tex ? g_tex[g_win_tex].t : NULL;
++        g_xr_failed = !SDL_SubmitGPUCommandBuffer(cb) || !mw2_xr_submit(g_xr, images);
++        list_reset();
++        return;
++    }
++#endif
+     if (MW2_DEVELOPMENT_LOGS && stats) t1 = SDL_GetPerformanceCounter();
+     if (g_win && g_win_tex) {
+         bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(cb, g_win, &sc, &sw, &sh);
+diff --git a/src/xr_game.c b/src/xr_game.c
+new file mode 100644
+index 0000000..331e810
+--- /dev/null
++++ b/src/xr_game.c
+@@ -0,0 +1,521 @@
++#include "xr_game.h"
++
++#include <openxr/openxr.h>
++#include <SDL3/SDL.h>
++#include <SDL3/SDL_openxr.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#define FRAME_PROFILE "/interaction_profiles/valve/frame_controller_valve"
++#define FRAME_EXTENSION "XR_VALVE_frame_controller_interaction"
++
++typedef struct {
++    XrSwapchain handle;
++    SDL_GPUTexture **images;
++    XrRect2Di rect;
++} surface;
++
++struct mw2_xr_game {
++    XrInstance instance;
++    XrSystemId system;
++    XrSession session;
++    XrSpace local;
++    XrActionSet actions;
++    XrAction buttons[VR_BUTTON_COUNT], sticks[2];
++    XrView views[MW2_XR_EYES];
++    XrPosef anchor;
++    XrFrameState state;
++    XrTime last_time, start_time, view_down, focused_since;
++    SDL_GPUDevice *gpu;
++    surface targets[MW2_XR_SURFACES];
++    mw2_vr_input input;
++    bool running, focused, exiting, pending, anchored, armed, smoke, logged_profile;
++    bool view_recentered, focused_anchor;
++    unsigned submitted;
++    Uint64 ready_deadline;
++};
++
++static const XrViewConfigurationType stereo = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
++static const XrViewStateFlags valid_poses = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
++
++static bool checked(XrResult result, const char *operation)
++{
++    if (result == XR_SUCCESS) return true;
++    fprintf(stderr, "[openxr] %s returned %d\n", operation, (int)result);
++    return false;
++}
++
++mw2_xr_game *mw2_xr_new(void)
++{
++    mw2_xr_game *xr = calloc(1, sizeof *xr);
++    if (xr) {
++        if (!SDL_GetHint(SDL_HINT_OPENXR_LIBRARY))
++            SDL_SetHint(SDL_HINT_OPENXR_LIBRARY, "libopenxr_loader.so.1");
++        xr->smoke = getenv("MW2_VR_SMOKE") != NULL;
++    }
++    return xr;
++}
++
++bool mw2_xr_device_props(mw2_xr_game *xr, uint32_t props)
++{
++    static const char *const extensions[] = {FRAME_EXTENSION};
++    xr->instance = XR_NULL_HANDLE;
++    return SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN, true) &&
++           SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_INSTANCE_POINTER, &xr->instance) &&
++           SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_SYSTEM_ID_POINTER, &xr->system) &&
++           SDL_SetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_FORM_FACTOR_NUMBER, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY) &&
++           SDL_SetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_VERSION_NUMBER, XR_MAKE_VERSION(1, 0, 0)) &&
++           SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_APPLICATION_NAME_STRING, "MechWarrior 2 VR") &&
++           SDL_SetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_EXTENSION_COUNT_NUMBER, 1) &&
++           SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_EXTENSION_NAMES_POINTER, (void *)extensions);
++}
++
++static bool action(mw2_xr_game *xr, XrAction *out, XrActionSuggestedBinding *binding,
++                   XrActionType type, const char *name, const char *label, const char *path)
++{
++    XrActionCreateInfo info = {.type = XR_TYPE_ACTION_CREATE_INFO, .actionType = type};
++    SDL_strlcpy(info.actionName, name, sizeof info.actionName);
++    SDL_strlcpy(info.localizedActionName, label, sizeof info.localizedActionName);
++    if (!checked(xrCreateAction(xr->actions, &info, out), "xrCreateAction") ||
++        !checked(xrStringToPath(xr->instance, path, &binding->binding), path))
++        return false;
++    binding->action = *out;
++    return true;
++}
++
++static bool setup_input(mw2_xr_game *xr)
++{
++    static const struct { const char *name, *label, *path; } buttons[VR_BUTTON_COUNT] = {
++        [VR_FIRE] = {"fire", "Fire Selected Weapon", "/user/hand/right/input/trigger/value"},
++        [VR_GROUP_FIRE] = {"group_fire", "Fire Weapon Group", "/user/hand/left/input/trigger/value"},
++        [VR_JUMP] = {"jump", "Jump Jets", "/user/hand/right/input/a/click"},
++        [VR_BACK] = {"back", "Back", "/user/hand/right/input/b/click"},
++        [VR_WEAPON] = {"weapon", "Cycle Weapon", "/user/hand/right/input/x/click"},
++        [VR_TARGET] = {"target", "Next Target", "/user/hand/right/input/y/click"},
++        [VR_INSPECT] = {"inspect", "Inspect Target", "/user/hand/right/input/bumper/click"},
++        [VR_GROUP] = {"group", "Cycle Weapon Group", "/user/hand/left/input/bumper/click"},
++        [VR_NAV] = {"nav", "Next Nav Point", "/user/hand/left/input/dpad_right/click"},
++        [VR_PREV_TARGET] = {"prev_target", "Previous Target", "/user/hand/left/input/dpad_left/click"},
++        [VR_UP] = {"up", "Menu Up", "/user/hand/left/input/dpad_up/click"},
++        [VR_DOWN] = {"down", "Menu Down", "/user/hand/left/input/dpad_down/click"},
++        [VR_MENU] = {"pause", "Pause Menu", "/user/hand/right/input/menu/click"},
++        [VR_RECENTER] = {"view", "Back or Recenter", "/user/hand/left/input/view/click"}
++    };
++    const XrActionSetCreateInfo set = {
++        .type = XR_TYPE_ACTION_SET_CREATE_INFO, .actionSetName = "flight", .localizedActionSetName = "Flight"
++    };
++    XrActionSuggestedBinding bindings[VR_BUTTON_COUNT + 2];
++    XrInteractionProfileSuggestedBinding profile = {
++        .type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
++        .countSuggestedBindings = SDL_arraysize(bindings), .suggestedBindings = bindings
++    };
++    if (!checked(xrCreateActionSet(xr->instance, &set, &xr->actions), "xrCreateActionSet")) return false;
++    for (int i = 0; i < VR_BUTTON_COUNT; ++i) {
++        if (!action(xr, &xr->buttons[i], &bindings[i], XR_ACTION_TYPE_BOOLEAN_INPUT,
++                    buttons[i].name, buttons[i].label, buttons[i].path)) return false;
++    }
++    if (!action(xr, &xr->sticks[0], &bindings[VR_BUTTON_COUNT], XR_ACTION_TYPE_VECTOR2F_INPUT,
++                "drive", "Throttle and Steer", "/user/hand/left/input/thumbstick") ||
++        !action(xr, &xr->sticks[1], &bindings[VR_BUTTON_COUNT + 1], XR_ACTION_TYPE_VECTOR2F_INPUT,
++                "aim", "Aim Torso", "/user/hand/right/input/thumbstick") ||
++        !checked(xrStringToPath(xr->instance, FRAME_PROFILE, &profile.interactionProfile), "Frame interaction profile") ||
++        !checked(xrSuggestInteractionProfileBindings(xr->instance, &profile), "Frame suggested bindings"))
++        return false;
++    fprintf(stderr, "[openxr] Frame suggested bindings accepted\n");
++    const XrSessionActionSetsAttachInfo attach = {
++        .type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, .countActionSets = 1, .actionSets = &xr->actions
++    };
++    return checked(xrAttachSessionActionSets(xr->session, &attach), "xrAttachSessionActionSets");
++}
++
++static bool make_targets(mw2_xr_game *xr)
++{
++    uint32_t count;
++    XrViewConfigurationView views[MW2_XR_EYES] = {
++        {.type = XR_TYPE_VIEW_CONFIGURATION_VIEW}, {.type = XR_TYPE_VIEW_CONFIGURATION_VIEW}
++    };
++    if (!checked(xrEnumerateViewConfigurationViews(xr->instance, xr->system, stereo, MW2_XR_EYES,
++                                                 &count, views), "xrEnumerateViewConfigurationViews") ||
++        count != MW2_XR_EYES) return false;
++    int format_count = 0;
++    SDL_GPUTextureFormat *formats = SDL_GetGPUXRSwapchainFormats(xr->gpu, xr->session, &format_count);
++    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
++    for (int i = 0; formats && i < format_count; ++i) {
++        if (formats[i] == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB) {
++            format = formats[i];
++            break;
++        }
++    }
++    SDL_free(formats);
++    if (format == SDL_GPU_TEXTUREFORMAT_INVALID) {
++        fprintf(stderr, "[openxr] RGBA8 sRGB eye images unavailable\n");
++        return false;
++    }
++    for (int i = 0; i < MW2_XR_SURFACES; ++i) {
++        const bool hud = i == MW2_XR_HUD;
++        surface *target = &xr->targets[i];
++        /* Keep the launch size fixed. The Frame's recommended extent is the upper bound. */
++        const XrSwapchainCreateInfo info = {
++            .type = XR_TYPE_SWAPCHAIN_CREATE_INFO,
++            .usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
++            .sampleCount = 1, .faceCount = 1, .arraySize = 1, .mipCount = 1,
++            .width = hud ? MW2_XR_HUD_WIDTH : SDL_min(views[i].recommendedImageRectWidth, 1728),
++            .height = hud ? MW2_XR_HUD_HEIGHT : SDL_min(views[i].recommendedImageRectHeight, 1728)
++        };
++        if (!checked(SDL_CreateGPUXRSwapchain(xr->gpu, xr->session, &info, format,
++                                             &target->handle, &target->images), "SDL_CreateGPUXRSwapchain")) return false;
++        target->rect.extent = (XrExtent2Di){(int32_t)info.width, (int32_t)info.height};
++        fprintf(stderr, "[openxr] %s %u x %u RGBA8 sRGB\n", hud ? "HUD" : i == 0 ? "left eye" : "right eye",
++                info.width, info.height);
++    }
++    return true;
++}
++
++bool mw2_xr_start(mw2_xr_game *xr, SDL_GPUDevice *gpu)
++{
++    xr->gpu = gpu;
++    const XrSessionCreateInfo session = {.type = XR_TYPE_SESSION_CREATE_INFO};
++    const XrReferenceSpaceCreateInfo space = {
++        .type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO, .referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL,
++        .poseInReferenceSpace.orientation.w = 1.f
++    };
++    XrEnvironmentBlendMode modes[3];
++    uint32_t count = 0;
++    if (!checked(xrEnumerateEnvironmentBlendModes(xr->instance, xr->system, stereo, SDL_arraysize(modes),
++                                                 &count, modes), "xrEnumerateEnvironmentBlendModes"))
++        return false;
++    bool opaque = false;
++    for (uint32_t i = 0; i < count; ++i) opaque |= modes[i] == XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
++    if (!opaque) return false;
++    xr->ready_deadline = SDL_GetTicks() + 30000;
++    return checked(SDL_CreateGPUXRSession(gpu, &session, &xr->session), "SDL_CreateGPUXRSession") &&
++           setup_input(xr) && checked(xrCreateReferenceSpace(xr->session, &space, &xr->local), "xrCreateReferenceSpace") &&
++           make_targets(xr);
++}
++
++static bool events(mw2_xr_game *xr)
++{
++    for (;;) {
++        XrEventDataBuffer event = {.type = XR_TYPE_EVENT_DATA_BUFFER};
++        XrResult result = xrPollEvent(xr->instance, &event);
++        if (result == XR_EVENT_UNAVAILABLE) return true;
++        if (!checked(result, "xrPollEvent")) return false;
++        if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
++            xr->exiting = true;
++            return true;
++        }
++        if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) xr->anchored = false;
++        if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) xr->logged_profile = false;
++        if (event.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) continue;
++        const XrEventDataSessionStateChanged *change = (const void *)&event;
++        if (change->session != xr->session) continue;
++        const XrSessionState state = change->state;
++        fprintf(stderr, "[openxr] session state %d\n", (int)state);
++        xr->focused = state == XR_SESSION_STATE_FOCUSED;
++        if (!xr->focused) {
++            xr->input = (mw2_vr_input){0};
++            xr->armed = false;
++            xr->view_down = xr->focused_since = 0;
++        }
++        if (state == XR_SESSION_STATE_READY) {
++            const XrSessionBeginInfo begin = {.type = XR_TYPE_SESSION_BEGIN_INFO, .primaryViewConfigurationType = stereo};
++            if (!checked(xrBeginSession(xr->session, &begin), "xrBeginSession")) return false;
++            xr->running = true;
++        } else if (state == XR_SESSION_STATE_STOPPING) {
++            if (!checked(xrEndSession(xr->session), "xrEndSession")) return false;
++            xr->running = false;
++            xr->last_time = 0;
++        } else if (state == XR_SESSION_STATE_LOSS_PENDING || state == XR_SESSION_STATE_EXITING) {
++            xr->exiting = true;
++        }
++    }
++}
++
++static float deadzone(float axis)
++{
++    const float magnitude = fabsf(axis);
++    return magnitude <= .18f ? 0.f : copysignf((magnitude - .18f) / .82f, axis);
++}
++
++static mw2_vr_input poll_input(mw2_xr_game *xr)
++{
++    mw2_vr_input next = {0};
++    const XrActiveActionSet active = {.actionSet = xr->actions};
++    const XrActionsSyncInfo sync = {.type = XR_TYPE_ACTIONS_SYNC_INFO, .countActiveActionSets = 1, .activeActionSets = &active};
++    if (!xr->focused || xrSyncActions(xr->session, &sync) != XR_SUCCESS) return next;
++    XrActionStateGetInfo get = {.type = XR_TYPE_ACTION_STATE_GET_INFO};
++    for (int i = 0; i < VR_BUTTON_COUNT; ++i) {
++        XrActionStateBoolean value = {.type = XR_TYPE_ACTION_STATE_BOOLEAN};
++        get.action = xr->buttons[i];
++        if (xrGetActionStateBoolean(xr->session, &get, &value) == XR_SUCCESS && value.isActive)
++            next.held[i] = value.currentState != XR_FALSE;
++    }
++    XrVector2f axes[2] = {0};
++    for (int i = 0; i < 2; ++i) {
++        XrActionStateVector2f vec = {.type = XR_TYPE_ACTION_STATE_VECTOR2F};
++        get.action = xr->sticks[i];
++        if (xrGetActionStateVector2f(xr->session, &get, &vec) == XR_SUCCESS && vec.isActive)
++            axes[i] = vec.currentState;
++    }
++    next.move_x = deadzone(axes[0].x);
++    next.move_y = deadzone(axes[0].y);
++    next.aim_x = deadzone(axes[1].x);
++    next.aim_y = deadzone(axes[1].y);
++    if (!xr->logged_profile) {
++        XrPath hand;
++        XrInteractionProfileState profile = {.type = XR_TYPE_INTERACTION_PROFILE_STATE};
++        char path[XR_MAX_PATH_LENGTH];
++        uint32_t length;
++        if (xrStringToPath(xr->instance, "/user/hand/right", &hand) == XR_SUCCESS &&
++            xrGetCurrentInteractionProfile(xr->session, hand, &profile) == XR_SUCCESS && profile.interactionProfile &&
++            xrPathToString(xr->instance, profile.interactionProfile, sizeof path, &length, path) == XR_SUCCESS) {
++            fprintf(stderr, "[openxr] active profile %s\n", path);
++            xr->logged_profile = true;
++        }
++    }
++    if (!xr->armed) {
++        bool neutral = next.move_x == 0 && next.move_y == 0 && next.aim_x == 0 && next.aim_y == 0;
++        for (int i = 0; i < VR_BUTTON_COUNT; ++i) neutral &= !next.held[i];
++        xr->armed = neutral;
++        return (mw2_vr_input){0};
++    }
++    for (int i = 0; i < VR_BUTTON_COUNT; ++i) next.pressed[i] = next.held[i] && !xr->input.held[i];
++    return next;
++}
++
++static XrQuaternionf mul(XrQuaternionf a, XrQuaternionf b)
++{
++    return (XrQuaternionf){
++        a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
++        a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x,
++        a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w,
++        a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z
++    };
++}
++
++static XrVector3f rotate(XrQuaternionf q, XrVector3f v)
++{
++    const XrQuaternionf r = mul(mul(q, (XrQuaternionf){v.x, v.y, v.z, 0}),
++                                (XrQuaternionf){-q.x, -q.y, -q.z, q.w});
++    return (XrVector3f){r.x, r.y, r.z};
++}
++
++static void locate_eyes(mw2_xr_game *xr, mw2_vr_frame *frame)
++{
++    const XrVector3f left = xr->views[0].pose.position, right = xr->views[1].pose.position;
++    const XrVector3f center = {(left.x + right.x)*.5f, (left.y + right.y)*.5f, (left.z + right.z)*.5f};
++    if (!xr->anchored || xr->input.pressed[VR_RECENTER]) {
++        const XrVector3f forward = rotate(xr->views[0].pose.orientation, (XrVector3f){0, 0, -1});
++        const float half_yaw = .5f * atan2f(-forward.x, -forward.z);
++        xr->anchor = (XrPosef){{0, sinf(half_yaw), 0, cosf(half_yaw)}, center};
++        xr->anchored = true;
++    }
++    const XrQuaternionf q = xr->anchor.orientation;
++    const XrQuaternionf inverse = {-q.x, -q.y, -q.z, q.w};
++    XrVector3f lean = {center.x-xr->anchor.position.x, center.y-xr->anchor.position.y, center.z-xr->anchor.position.z};
++    const float length = sqrtf(lean.x*lean.x + lean.y*lean.y + lean.z*lean.z);
++    if (length > .35f) { lean.x *= .35f/length; lean.y *= .35f/length; lean.z *= .35f/length; }
++    for (int i = 0; i < MW2_XR_EYES; ++i) {
++        const XrView *view = &xr->views[i];
++        const XrVector3f pos = view->pose.position;
++        const XrVector3f eye = rotate(inverse, (XrVector3f){
++            lean.x+pos.x-center.x, lean.y+pos.y-center.y, lean.z+pos.z-center.z
++        });
++        const XrQuaternionf facing = mul(inverse, view->pose.orientation);
++        frame->eyes[i] = (mw2_vr_eye){
++            .quat = {facing.x, facing.y, facing.z, facing.w}, .pos = {eye.x, eye.y, eye.z},
++            .tangents = {tanf(view->fov.angleLeft), tanf(view->fov.angleRight),
++                         tanf(view->fov.angleDown), tanf(view->fov.angleUp)},
++            .width = xr->targets[i].rect.extent.width, .height = xr->targets[i].rect.extent.height
++        };
++    }
++}
++
++static bool end_frame(mw2_xr_game *xr, uint32_t count, const XrCompositionLayerBaseHeader *const *layers)
++{
++    const XrFrameEndInfo end = {
++        .type = XR_TYPE_FRAME_END_INFO, .displayTime = xr->state.predictedDisplayTime,
++        .environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE, .layerCount = count, .layers = layers
++    };
++    xr->pending = false;
++    return checked(xrEndFrame(xr->session, &end), "xrEndFrame");
++}
++
++int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
++{
++    if (xr->pending && !end_frame(xr, 0, NULL)) return -2;
++    if (!events(xr)) return -2;
++    if (xr->exiting) return -1;
++    if (!xr->running) {
++        if (xr->smoke && SDL_GetTicks() > xr->ready_deadline) return -2;
++        SDL_Delay(10);
++        return 0;
++    }
++    xr->state = (XrFrameState){.type = XR_TYPE_FRAME_STATE};
++    if (!checked(xrWaitFrame(xr->session, NULL, &xr->state), "xrWaitFrame")) return -2;
++    const XrResult begun = xrBeginFrame(xr->session, NULL);
++    if (begun != XR_FRAME_DISCARDED && !checked(begun, "xrBeginFrame")) return -2;
++    xr->pending = true;
++    const XrTime now = xr->state.predictedDisplayTime;
++    if (!xr->start_time) xr->start_time = now;
++    const double elapsed = (double)(now - xr->start_time) * 1e-9;
++    if (xr->smoke && elapsed > 12.0) return -1;
++    if (begun == XR_FRAME_DISCARDED || (!xr->state.shouldRender && !xr->smoke)) {
++        xr->last_time = 0;
++        return end_frame(xr, 0, NULL) ? 0 : -2;
++    }
++    const XrViewLocateInfo locate = {
++        .type = XR_TYPE_VIEW_LOCATE_INFO, .viewConfigurationType = stereo, .displayTime = now, .space = xr->local
++    };
++    XrViewState state = {.type = XR_TYPE_VIEW_STATE};
++    uint32_t count;
++    for (int i = 0; i < MW2_XR_EYES; ++i) xr->views[i] = (XrView){.type = XR_TYPE_VIEW};
++    if (!checked(xrLocateViews(xr->session, &locate, &state, MW2_XR_EYES, &count, xr->views), "xrLocateViews")) return -2;
++    if (count != MW2_XR_EYES || ((state.viewStateFlags & valid_poses) != valid_poses && !xr->smoke)) {
++        xr->last_time = 0;
++        return end_frame(xr, 0, NULL) ? 0 : -2;
++    }
++    if (xr->smoke) {
++        /* Deterministic display poses are available only for the one-shot unattended run. */
++        const float yaw = elapsed >= 8 ? 3.14159265f : elapsed >= 4 ? 1.57079633f : 0.f;
++        const XrQuaternionf orientation = {0, sinf(.5f*yaw), 0, cosf(.5f*yaw)};
++        for (int i = 0; i < MW2_XR_EYES; ++i) {
++            xr->views[i].pose = (XrPosef){orientation, rotate(orientation, (XrVector3f){i == 0 ? -.032f : .032f, 0, 0})};
++        }
++    }
++
++    mw2_vr_input input = poll_input(xr);
++    const bool view_pressed = input.pressed[VR_RECENTER];
++    input.pressed[VR_RECENTER] = false;
++    if (view_pressed) {
++        xr->view_down = now;
++        xr->view_recentered = false;
++    }
++    if (xr->view_down && input.held[VR_RECENTER] && !xr->view_recentered && now - xr->view_down >= 1000000000) {
++        input.pressed[VR_RECENTER] = true;
++        xr->view_recentered = true;
++    }
++    if (xr->view_down && !input.held[VR_RECENTER]) {
++        if (!xr->view_recentered) input.pressed[VR_BACK] = true;
++        xr->view_down = 0;
++    }
++    if (xr->focused && !xr->smoke && !xr->focused_anchor) {
++        if (!xr->focused_since) xr->focused_since = now;
++        if (now - xr->focused_since >= 400000000) {
++            xr->anchored = false;
++            xr->focused_anchor = true;
++        }
++    }
++    if (xr->smoke && elapsed > 8.5 && elapsed < 11.5) {
++        input.move_y = .65f;
++        input.move_x = .25f;
++        input.held[VR_FIRE] = elapsed >= 9.0 && elapsed < 10.0;
++    }
++    xr->input = input;
++    const bool playing = xr->focused || xr->smoke;
++    const float dt = xr->last_time && now > xr->last_time ? (float)((double)(now - xr->last_time) * 1e-9) : 0.f;
++    xr->last_time = playing ? now : 0;
++    *frame = (mw2_vr_frame){
++        .input = input, .elapsed = (float)elapsed, .dt = playing ? fminf(dt, 1.f/15.f) : 0.f, .focused = playing,
++        .smoke = xr->smoke, .frame = xr->submitted
++    };
++    locate_eyes(xr, frame);
++    return 1;
++}
++
++bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUTexture *const surfaces[MW2_XR_SURFACES])
++{
++    if (!xr->pending) return false;
++    XrCompositionLayerProjectionView eyes[MW2_XR_EYES] = {0};
++    const XrCompositionLayerProjection projection = {
++        .type = XR_TYPE_COMPOSITION_LAYER_PROJECTION, .space = xr->local,
++        .viewCount = MW2_XR_EYES, .views = eyes
++    };
++    const XrVector3f panel = rotate(xr->anchor.orientation, (XrVector3f){0, 0, -1.5f});
++    const XrCompositionLayerQuad hud = {
++        .type = XR_TYPE_COMPOSITION_LAYER_QUAD, .space = xr->local,
++        .layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
++        .eyeVisibility = XR_EYE_VISIBILITY_BOTH,
++        .subImage = {xr->targets[MW2_XR_HUD].handle, xr->targets[MW2_XR_HUD].rect, 0},
++        .pose = {xr->anchor.orientation, {xr->anchor.position.x + panel.x, xr->anchor.position.y + panel.y, xr->anchor.position.z + panel.z}},
++        .size = {1.18f, .885f}
++    };
++    const XrCompositionLayerBaseHeader *layers[] = {
++        (const XrCompositionLayerBaseHeader *)&projection, (const XrCompositionLayerBaseHeader *)&hud
++    };
++    const XrSwapchainImageAcquireInfo acquire = {.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
++    const XrSwapchainImageWaitInfo wait = {.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, .timeout = XR_INFINITE_DURATION};
++    const XrSwapchainImageReleaseInfo release = {.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
++    uint32_t indices[MW2_XR_SURFACES];
++    int available = 0;
++    bool ok = true;
++    for (int i = 0; i < MW2_XR_SURFACES; ++i) {
++        const surface *target = &xr->targets[i];
++        if (!surfaces[i] ||
++            !checked(xrAcquireSwapchainImage(target->handle, &acquire, &indices[i]), "xrAcquireSwapchainImage") ||
++            !checked(xrWaitSwapchainImage(target->handle, &wait), "xrWaitSwapchainImage")) {
++            ok = false;
++            break;
++        }
++        ++available;
++        if (i < MW2_XR_EYES) eyes[i] = (XrCompositionLayerProjectionView){
++            .type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, .pose = xr->views[i].pose, .fov = xr->views[i].fov,
++            .subImage = {target->handle, target->rect, 0}
++        };
++    }
++    if (ok) {
++        SDL_GPUCommandBuffer *cb = SDL_AcquireGPUCommandBuffer(xr->gpu);
++        if (!cb) ok = false;
++        else {
++            SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(cb);
++            for (int i = 0; i < MW2_XR_SURFACES; ++i) {
++                const surface *target = &xr->targets[i];
++                const SDL_GPUTextureLocation src = {.texture = surfaces[i]};
++                const SDL_GPUTextureLocation dst = {.texture = target->images[indices[i]]};
++                /* Raw RGBA8 copy preserves encoded game colour when presented in the sRGB view. */
++                SDL_CopyGPUTextureToTexture(pass, &src, &dst, (Uint32)target->rect.extent.width,
++                                           (Uint32)target->rect.extent.height, 1, false);
++            }
++            SDL_EndGPUCopyPass(pass);
++            SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
++            ok = fence && SDL_WaitForGPUFences(xr->gpu, true, &fence, 1);
++            if (!ok) SDL_WaitForGPUIdle(xr->gpu);
++            if (fence) SDL_ReleaseGPUFence(xr->gpu, fence);
++        }
++        if (!ok) fprintf(stderr, "[openxr] submit eye copies: %s\n", SDL_GetError());
++    }
++    for (int i = 0; i < available; ++i)
++        if (!checked(xrReleaseSwapchainImage(xr->targets[i].handle, &release), "xrReleaseSwapchainImage")) ok = false;
++    if (!end_frame(xr, ok ? 2 : 0, ok ? layers : NULL) || !ok) return false;
++    ++xr->submitted;
++    if (xr->submitted == 1 || (xr->smoke && xr->submitted % 120 == 0))
++        fprintf(stderr, "[openxr] stereo projections submitted %u\n", xr->submitted);
++    return true;
++}
++
++void mw2_xr_stop(mw2_xr_game *xr)
++{
++    if (!xr) return;
++    if (xr->pending) end_frame(xr, 0, NULL);
++    if (xr->gpu) SDL_WaitForGPUIdle(xr->gpu);
++    if (xr->submitted)
++        fprintf(stderr, "[openxr] session complete: %u stereo frames, %.2f s of display time\n",
++                xr->submitted, (double)(xr->state.predictedDisplayTime - xr->start_time) * 1e-9);
++    for (int i = MW2_XR_SURFACES - 1; i >= 0; --i) {
++        const surface *target = &xr->targets[i];
++        if (target->images) SDL_DestroyGPUXRSwapchain(xr->gpu, target->handle, target->images);
++        else if (target->handle) xrDestroySwapchain(target->handle);
++    }
++    if (xr->local) xrDestroySpace(xr->local);
++    if (xr->session) xrDestroySession(xr->session);
++    if (xr->actions) xrDestroyActionSet(xr->actions);
++}
++
++void mw2_xr_free(mw2_xr_game *xr)
++{
++    if (!xr) return;
++    /* Successful creation hands ownership of the instance to the application. */
++    if (xr->gpu && xr->instance) xrDestroyInstance(xr->instance);
++    free(xr);
++}
+diff --git a/src/xr_game.h b/src/xr_game.h
+new file mode 100644
+index 0000000..36b1e68
+--- /dev/null
++++ b/src/xr_game.h
+@@ -0,0 +1,47 @@
++#ifndef MW2_XR_GAME_H
++#define MW2_XR_GAME_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++enum { MW2_XR_EYES = 2, MW2_XR_HUD = 2, MW2_XR_SURFACES = 3 };
++enum { MW2_XR_HUD_WIDTH = 1024, MW2_XR_HUD_HEIGHT = 768 };
++
++typedef enum {
++    VR_FIRE, VR_GROUP_FIRE, VR_JUMP, VR_BACK, VR_WEAPON, VR_TARGET,
++    VR_INSPECT, VR_GROUP, VR_NAV, VR_PREV_TARGET, VR_UP, VR_DOWN,
++    VR_MENU, VR_RECENTER, VR_BUTTON_COUNT
++} mw2_vr_button;
++
++typedef struct {
++    float move_x, move_y, aim_x, aim_y;
++    bool held[VR_BUTTON_COUNT], pressed[VR_BUTTON_COUNT];
++} mw2_vr_input;
++
++/* Pose relative to the pilot's seated orientation, in OpenXR axes and metres. */
++typedef struct {
++    float quat[4], pos[3], tangents[4];   /* left, right, down, up */
++    int width, height;
++} mw2_vr_eye;
++
++typedef struct {
++    mw2_vr_eye eyes[MW2_XR_EYES];
++    mw2_vr_input input;
++    float dt, elapsed;
++    bool focused, smoke;
++    unsigned frame;
++} mw2_vr_frame;
++
++struct SDL_GPUDevice;
++struct SDL_GPUTexture;
++typedef struct mw2_xr_game mw2_xr_game;
++
++mw2_xr_game *mw2_xr_new(void);
++bool mw2_xr_device_props(mw2_xr_game *xr, uint32_t props);
++bool mw2_xr_start(mw2_xr_game *xr, struct SDL_GPUDevice *gpu);
++int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame);  /* -2 error, -1 exit, 0 idle, 1 render */
++bool mw2_xr_submit(mw2_xr_game *xr, struct SDL_GPUTexture *const surfaces[MW2_XR_SURFACES]);
++void mw2_xr_stop(mw2_xr_game *xr);  /* release session and its textures before GPU device */
++void mw2_xr_free(mw2_xr_game *xr);
++
++#endif
+diff --git a/tools/glview.c b/tools/glview.c
+index 25ab50c..04fa31c 100644
+--- a/tools/glview.c
++++ b/tools/glview.c
+@@ -229,7 +229,35 @@ static int dbg_keys(void)
+     }
+     return enabled || g_cheat_dbg;
+ }
++#ifdef MW2_OPENXR
++#include <signal.h>
++static int g_vr;
++static volatile sig_atomic_t g_vr_stop;
++
++static void vr_stop(int sig)
++{
++    (void)sig;
++    g_vr_stop = 1;
++}
++static mw2_vr_frame g_vr_frame;
++
++static int vr_held(const char *name)
++{
++    static const struct { const char *name; mw2_vr_button button; } mapped[] = {
++        {"weapon_fire", VR_FIRE}, {"jumpjet_enabled", VR_JUMP},
++        {"weapon_cycle", VR_WEAPON}, {"advance_target", VR_TARGET},
++        {"inspect_target", VR_INSPECT}, {"weapon_cycle_group", VR_GROUP},
++        {"advance_nav", VR_NAV}, {"previous_target", VR_PREV_TARGET}
++    };
++    if (g_vr)
++        for (size_t i = 0; i < sizeof mapped / sizeof mapped[0]; ++i)
++            if (g_vr_frame.input.held[mapped[i].button] && !strcmp(name, mapped[i].name)) return 1;
++    return 0;
++}
++#define H(name) (vr_held(name) || (g_im_ok && im_held(&g_im, name, ks)))
++#else
+ #define H(name) (g_im_ok && im_held(&g_im, name, ks))
++#endif
+ 
+ static mech3d    g_mech;          /* the viewed mech, kept for posing */
+ static float     g_test_vhead;    /* TEST ONLY (MW2_TEST_VIEWER's third value): the viewed mech's heading */
+@@ -301,6 +329,9 @@ static int       g_notex_world, g_notex_actors;   /* Combat Variables: TERRAIN /
+ static void write_results(void)
+ {
+     char rp[1100];
++#ifdef MW2_OPENXR
++    if (g_vr && getenv("MW2_VR_SMOKE")) return;
++#endif
+     if (g_results_written || !g_sim_ok || !getenv("MW2_INSTALL_DIR")) return;
+     snprintf(rp, sizeof rp, "%s/MW2MSN.CFG", getenv("MW2_INSTALL_DIR"));
+     if (msim_write_results(&g_sim, rp) == 0 && MW2_DEVELOPMENT_LOGS)
+@@ -9173,6 +9204,90 @@ static int dos_unit_draw_sequence(int unit)
+     return 0;
+ }
+ 
++#ifdef MW2_OPENXR
++static glr_vr_camera vr_camera(const mw2_vr_eye *eye, const float anchor[3], float heading)
++{
++    const float x = eye->quat[0], y = eye->quat[1], z = eye->quat[2], w = eye->quat[3];
++    const float angle = heading * (3.14159265f / 180.f);
++    const float c = cosf(angle), s = sinf(angle);
++    glr_vr_camera camera = {
++        .eye = {anchor[0] + 100.f*(c*eye->pos[0] - s*eye->pos[2]),
++                anchor[1] + 100.f*eye->pos[1],
++               -anchor[2] + 100.f*(s*eye->pos[0] + c*eye->pos[2])},
++        .basis = {
++            {1.f-2.f*(y*y+z*z), 2.f*(x*y+w*z), 2.f*(x*z-w*y)},
++            {2.f*(x*y-w*z), 1.f-2.f*(x*x+z*z), 2.f*(y*z+w*x)},
++            {2.f*(x*z+w*y), 2.f*(y*z-w*x), 1.f-2.f*(x*x+y*y)}
++        }
++    };
++    for (int i = 0; i < 3; ++i) {
++        const float a = camera.basis[i][0], b = camera.basis[i][2];
++        camera.basis[i][0] = c*a - s*b;
++        camera.basis[i][2] = s*a + c*b;
++    }
++    memcpy(camera.tangents, eye->tangents, sizeof camera.tangents);
++    return camera;
++}
++
++static void vr_dump(const char *path, int w, int h)
++{
++    unsigned char *pixels = malloc((size_t)w*(size_t)h*3);
++    if (!pixels) return;
++    FILE *out = fopen(path, "wb");
++    if (out) {
++        rb_read_rgb(0, 0, w, h, pixels);
++        fprintf(out, "P6\n%d %d\n255\n", w, h);
++        for (int y = h - 1; y >= 0; --y)
++            fwrite(pixels + (size_t)y*(size_t)w*3, 3, (size_t)w, out);
++        fclose(out);
++    }
++    free(pixels);
++}
++
++static void vr_scene(glr *r, glr_view *v, int w, int h)
++{
++    float anchor[3];
++    memcpy(anchor, v->eye, sizeof anchor);
++    const float heading = v->look_yaw;
++    const bool panel_only = g_satmap || g_sim.over || g_sim.player_unit.destroyed;
++    static unsigned next_dump;
++    const bool dump = g_vr_frame.smoke && next_dump < 3 && g_vr_frame.elapsed >= 2.f + 4.f*(float)next_dump;
++    for (int i = 0; i < MW2_XR_EYES; ++i) {
++        const mw2_vr_eye *eye = &g_vr_frame.eyes[i];
++        const glr_vr_camera camera = vr_camera(eye, anchor, heading);
++        glr_view view = *v;
++        view.vr_camera = &camera;
++        view.clip[2] = view.clip[3] = 0;
++        rb_xr_target(i, eye->width, eye->height);
++        if (panel_only) {
++            static const float black[4] = {0, 0, 0, 1};
++            rb_viewport(0, 0, eye->width, eye->height);
++            rb_scissor(0, 0, 0, 0, 0);
++            rb_clear(black, 1, 1);
++        } else glr_draw(r, &view, eye->width, eye->height);
++        if (dump) {
++            char path[48];
++            snprintf(path, sizeof path, "mw2-vr-%u-eye-%d.ppm", next_dump, i);
++            vr_dump(path, eye->width, eye->height);
++        }
++    }
++    if (dump) {
++        fprintf(stderr, "[openxr] cockpit capture %u, sim %d ms, throttle %.2f, position %d %d, live shots %d\n",
++                next_dump, g_sim.now, (double)g_throttle, g_pl.origin[0], g_pl.origin[2], g_sim.shot_count);
++        ++next_dump;
++    }
++    /* Match the HUD projection to the seated, yaw-only instrument panel (0.885 m at 1.5 m). */
++    v->look_pitch = 0;
++    v->vfov = 2.f * atanf(.885f/3.f) * (180.f/3.14159265f);
++    glr_dos_vr_hud(r, anchor, heading, v->vfov, w, h);
++    rb_target(0);
++    rb_viewport(0, 0, w, h);
++    rb_scissor(0, 0, 0, 0, 0);
++    static const float transparent[4] = {0, 0, 0, 0};
++    rb_clear(transparent, 1, 1);
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+     char err[256], title[256];
+@@ -9186,6 +9301,14 @@ int main(int argc, char **argv)
+ 
+ #ifdef MW2_CLASSIC_MAC
+     classic_flight_reset();
++#endif
++#ifdef MW2_OPENXR
++    g_vr = getenv("MW2_VR") != NULL;
++    if (g_vr) { signal(SIGINT, vr_stop); signal(SIGTERM, vr_stop); }
++    if (g_vr && (strcmp(rec, "@") || argc < 6 || strcmp(argv[3], "dos"))) {
++        fprintf(stderr, "Steam Frame VR requires a DOS mission (dos @ SCENE)\n");
++        return 2;
++    }
+ #endif
+     if (argc < 4) { fprintf(stderr, "usage: %s MODELS.PRJ TEXTURES.PRJ ati|3dfx [RECORD MISSION]\n", argv[0]); return 2; }
+     if (!(ma = prj_open(argv[1], err, sizeof err)) || !(ta = prj_open(argv[2], err, sizeof err))) { fprintf(stderr, "%s\n", err); exit_code = 1; goto cleanup; }
+@@ -9242,6 +9365,16 @@ int main(int argc, char **argv)
+         g_render_w = pc.render_w; g_render_h = pc.render_h;
+         g_cockpit_frame = mw2_development_env("MW2_COCKPIT_FRAME") ? atoi(mw2_development_env("MW2_COCKPIT_FRAME")) : 0;   /* 0: the engine's (repr 4), -1: none, 1: the old attempt */
+         if (mw2_development_env("MW2_RENDER")) { g_render_w = g_render_h = 0; sscanf(mw2_development_env("MW2_RENDER"), "%dx%d", &g_render_w, &g_render_h); }   /* tests */
++#ifdef MW2_OPENXR
++        if (g_vr) {
++            test = 1;
++            ww = MW2_XR_HUD_WIDTH;
++            wh = MW2_XR_HUD_HEIGHT;
++            flags = SDL_WINDOW_HIDDEN;
++            aa = 0;
++            g_render_w = g_render_h = 0;
++        }
++#endif
+         if (g_render_w) aa = 0;   /* the original resolutions: no multisampling (the window is only blitted to) */
+         gpu = pc.gpu == PORTCFG_GPU_D3D12 ? RB_GPU_D3D12 : pc.gpu == PORTCFG_GPU_VULKAN ? RB_GPU_VULKAN : RB_GPU_AUTO;
+         win = sim_window(g_win_w, g_win_h, flags);
+@@ -9290,6 +9423,9 @@ int main(int argc, char **argv)
+         g_hud_wide = !pc.hud_original;
+         if (mw2_development_env("MW2_HUD_LAYOUT")) g_hud_wide = strcmp(mw2_development_env("MW2_HUD_LAYOUT"), "original") != 0;   /* tests */
+         g_dos_sky_smooth = pc.dos_sky_smooth;
++#ifdef MW2_OPENXR
++        if (g_vr) dos_gouraud = GLR_DOS_GOURAUD_INTERPOLATED;
++#endif
+         if (mw2_development_env("MW2_DOS_SKY")) g_dos_sky_smooth = strcmp(mw2_development_env("MW2_DOS_SKY"), "smooth") == 0;   /* tests */
+         if (mw2_development_env("MW2_DOS_SHADING")) g_dos_sky_smooth = strcmp(mw2_development_env("MW2_DOS_SHADING"), "smooth") == 0;   /* tests */
+     }
+@@ -9384,7 +9520,11 @@ int main(int argc, char **argv)
+     memset(g_dos_vfx_remainder, 0, sizeof g_dos_vfx_remainder);
+     g_drop_level = 1.0f;
+     g_drop_frame = 0;
+-    if (mission && mission[0] && !mw2_development_env("MW2_AUTOPILOT")) {   /* the drop screen while the mission loads */
++    if (
++#ifdef MW2_OPENXR
++        !g_vr &&
++#endif
++        mission && mission[0] && !mw2_development_env("MW2_AUTOPILOT")) {   /* the drop screen while the mission loads */
+         drop_screen_build(ma, mission);
+         g_drop_t0 = SDL_GetTicks();
+         if (g_drop_indexed) {
+@@ -9430,6 +9570,13 @@ int main(int argc, char **argv)
+     if (!r) { exit_code = 1; goto cleanup; }
+     glr_set_dos_gouraud(r, dos_gouraud);
+     if (load(r, win, ma, ta, ati, rec, mission, camo, clan) != 0) { exit_code = 1; goto cleanup; }
++#ifdef MW2_OPENXR
++    if (g_vr && (!g_sim_ok || !g_pl_ok)) {
++        fprintf(stderr, "Could not load the requested cockpit mission\n");
++        exit_code = 1;
++        goto cleanup;
++    }
++#endif
+     g_sfx = sfx_create(ma, msim_dos_int);   /* NULL without an audio device: silent */
+     g_voice_off = g_sfx == NULL;
+     if (g_world && g_sim_ok && !g_drop_tex) music_start(g_sim.music_track);   /* the mission was loaded before the mixer existed (with the drop screen: as it fades) */
+@@ -9482,6 +9629,35 @@ int main(int argc, char **argv)
+         int exit_probe_single_sample = 0;
+         const int32_t frame_start = g_sim.now;
+         perf_frame_start();
++#ifdef MW2_OPENXR
++        if (g_vr) {
++            if (g_vr_stop) break;
++            SDL_PumpEvents();
++            if (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_QUIT, SDL_EVENT_QUIT) > 0) break;
++            const int ready = rb_xr_begin(&g_vr_frame);
++            if (ready < 0) {
++                if (ready < -1 || (getenv("MW2_VR_SMOKE") && g_vr_frame.elapsed < 10.f)) exit_code = 1;
++                break;
++            }
++            if (!ready) {
++                if (g_sfx) sfx_pause(g_sfx, 1);
++                continue;
++            }
++            const mw2_vr_input *in = &g_vr_frame.input;
++            if (in->pressed[VR_MENU]) {
++                if (g_mm_depth) mm_close_all();
++                else mm_open();
++            } else if (g_mm_depth) {
++                if (in->pressed[VR_BACK]) mm_key(SDLK_ESCAPE, 0);
++                else if (in->pressed[VR_JUMP]) mm_key(SDLK_RETURN, 0);
++                else if (in->pressed[VR_UP]) mm_key(SDLK_UP, 0);
++                else if (in->pressed[VR_DOWN]) mm_key(SDLK_DOWN, 0);
++                else if (in->pressed[VR_PREV_TARGET]) mm_key(SDLK_LEFT, 0);
++                else if (in->pressed[VR_NAV]) mm_key(SDLK_RIGHT, 0);
++            } else if (in->pressed[VR_UP]) g_show_objectives = !g_show_objectives;
++            if (g_sfx) sfx_pause(g_sfx, !g_vr_frame.focused || g_mm_depth || g_paused);
++        }
++#endif
+         if (g_drop_tex) {   /* hold the drop screen until 2 s after launch (user choice; was 5 s); the mission waits. Then
+                              * as the original: the mission's CD track starts and the drop screen fades to black over 0.86 s
+                              * before the first mission frame (DOSBox YELLSCN1 / TNJ1SCN1: the music from the start of the
+@@ -9953,6 +10129,9 @@ int main(int argc, char **argv)
+             static float dos_pending;
+             Uint64 now = SDL_GetTicks();
+             float dt = aprev ? (float)(now - aprev) / 1000.0f : 0;
++#ifdef MW2_OPENXR
++            if (g_vr) dt = g_vr_frame.dt;
++#endif
+             if (g_auto_on) dt = g_auto_dt;
+             else {   /* the game speed (mw2port.cfg speed=, default 0.85): the original ran slower than real time on its
+                       * period hardware (a Pentium MMX), and the port's pace felt quick */
+@@ -10205,6 +10384,13 @@ int main(int argc, char **argv)
+                         a = g_im_ok ? im_axis(&g_im, "throttle", ks, 1, &pr) : 0;
+                         if (pr == 2 && g_im_dev.joy) { if (a != last_jth) { sth.val = a; cth = 1; } last_jth = a; }
+                     }
++#ifdef MW2_OPENXR
++                    if (g_vr && !controls_paused && g_vr_frame.focused) {
++                        sp.val = g_vr_frame.input.aim_x;
++                        st.val = -g_vr_frame.input.aim_y;
++                        cp = ct = 1;
++                    }
++#endif
+                     if (cp) { sp.val = sp.val > 1 ? 1 : sp.val < -1 ? -1 : sp.val; g_twist_dem = sp.val * 90.0f; }   /* limits: below */
+                     if (ct) { st.val = st.val > 1 ? 1 : st.val < -1 ? -1 : st.val; g_pitch_dem = -st.val * 60.0f; }   /* g_pitch: up positive */
+                     if (cth) {   /* the integer floor(0x400 x (v + 1) / 2); the sign the reverse flag's */
+@@ -10214,6 +10400,12 @@ int main(int argc, char **argv)
+                         g_throttle = g_reverse ? -mg : mg;
+                         if (msim_dos_int) g_dos_pilot_throttle = g_throttle;
+                     }
++#ifdef MW2_OPENXR
++                    if (g_vr && !controls_paused && g_vr_frame.focused && !g_autopilot) {
++                        g_throttle = g_dos_pilot_throttle = g_vr_frame.input.move_y;
++                        g_reverse = g_throttle < 0.f;
++                    }
++#endif
+                     /* past the mech's twist limit the engine clamps the demand and raises torso_pan_set (input +0x1b,
+                      * 0x1001aaaf), which re-seeds the sink from the clamped value with its velocity zeroed (0x10039ee0
+                      * set path): no travel is stored beyond the limit. The port's +-30 tilt the same way */
+@@ -10351,6 +10543,12 @@ int main(int argc, char **argv)
+                      * (0x10031870): "Autopilot" (voice 65, table 0x1024f140) "disengaged" (voice 84, table 0x1024edb8) */
+                     int prt = 0;
+                     float axt = g_im_ok ? im_axis(&g_im, "legs_pan_delta", ks, 1, &prt) : 0;
++#ifdef MW2_OPENXR
++                    if (g_vr && (g_vr_frame.input.move_x != 0 || g_vr_frame.input.move_y != 0)) {
++                        prt = 1;
++                        axt = 1.f;
++                    }
++#endif
+                     if (g_autopilot && !offline && (H("legs_pan_minus") || H("legs_pan_plus") || (prt && fabsf(axt) >= 1e-7f) || g_feet_to_torso)) {
+                         g_autopilot = 0;
+                         hud_message_v2("Autopilot disengaged.", 65, 84);
+@@ -10459,6 +10657,12 @@ int main(int argc, char **argv)
+                 {
+                     int present = 0;
+                     float axis = g_im_ok ? im_axis(&g_im, "legs_pan_delta", ks, 1, &present) : 0;
++#ifdef MW2_OPENXR
++                    if (g_vr && !controls_paused && g_vr_frame.focused) {
++                        axis = g_vr_frame.input.move_x;
++                        present = 1;
++                    }
++#endif
+                     if (present) {
+                         if (msim_dos_int) dos_turn_command += axis * 1024.0f;
+                         else g_pl.heading += axis * turn * dt;
+@@ -10939,7 +11143,11 @@ int main(int argc, char **argv)
+                         }
+                         g_fire_was = 0;
+                     }
+-                    if (!controls_paused && g_im_ok && im_action_held(&g_im, "FIRE_WEAPON_GROUP", ks)) {
++                    int fire_group = g_im_ok && im_action_held(&g_im, "FIRE_WEAPON_GROUP", ks);
++#ifdef MW2_OPENXR
++                    fire_group |= g_vr && g_vr_frame.input.held[VR_GROUP_FIRE];
++#endif
++                    if (!controls_paused && fire_group) {
+                         group_trigger = 1;
+                         if (sel_group() >= 0) mask |= g_groups[sel_group()];   /* +0x27 -> 0x1005f3c8 */
+                     }
+@@ -11177,7 +11385,13 @@ int main(int argc, char **argv)
+                         } else jolt_step(g_sim.now, jo);
+                         memcpy(g_jolt_view, jo, sizeof g_jolt_view);
+                     }
+-                    v.eye[0] += g_jolt_view[0]; v.eye[1] += g_jolt_view[1]; v.eye[2] += g_jolt_view[2]; v.look_pitch -= g_jolt_view[3];   /* camera +0x10 positive = down */
++#ifdef MW2_OPENXR
++                    if (!g_vr)
++#endif
++                    {
++                        v.eye[0] += g_jolt_view[0]; v.eye[1] += g_jolt_view[1]; v.eye[2] += g_jolt_view[2];
++                        v.look_pitch -= g_jolt_view[3];
++                    }   /* camera +0x10 positive = down */
+                 }
+             }
+             if (msim_dos_int && g_world && g_sim_ok && g_pl_ok && g_pilot) {
+@@ -11631,6 +11845,9 @@ int main(int argc, char **argv)
+             last = now;
+         }
+         SDL_GetWindowSizeInPixels(win, &w, &h);   /* real pixels, incl. HiDPI */
++#ifdef MW2_OPENXR
++        if (g_vr) { w = MW2_XR_HUD_WIDTH; h = MW2_XR_HUD_HEIGHT; }
++#endif
+         const int cockpit_w = !g_render_w && VIEW_IN_COCKPIT && !g_satmap ? cockpit_width(w, h) : w;
+         rb_tex supersample = 0;
+         int cockpit_samples = 1;
+@@ -11662,7 +11879,11 @@ int main(int argc, char **argv)
+ #ifdef MW2_RB_GL12
+         if (preserve_dos) preserve_dos = rb_gl12_indexed_available();
+ #endif
+-        if (g_world && (preserve_dos || g_render_w || rgb565 || cockpit_w != w || cockpit_samples > 1)) {
++        if (
++#ifdef MW2_OPENXR
++            !g_vr &&
++#endif
++            g_world && (preserve_dos || g_render_w || rgb565 || cockpit_w != w || cockpit_samples > 1)) {
+             /* DOS renders 320 x 200 directly. The 3D looks retain their point-sampled 640 x 480 picture.
+              * The presenter stretches either 320 x 200 target to 4:3 for the VGA pixel aspect. */
+             const int downsample_320 = g_render_w == 320 && g_tex_kind != 3;
+@@ -11745,7 +11966,11 @@ int main(int argc, char **argv)
+             if (!g_sim.over) msim_end_now(&g_sim);
+             dos_exit_requested = 0;
+         }
+-        if (g_sim_ok && g_world && g_sim.over && g_tex_kind == 3 && !mw2_development_env("MW2_NO_EXIT_FADE")) {
++        if (
++#ifdef MW2_OPENXR
++            !g_vr &&
++#endif
++            g_sim_ok && g_world && g_sim.over && g_tex_kind == 3 && !mw2_development_env("MW2_NO_EXIT_FADE")) {
+             if (g_exit_state == DOS_EXIT_INACTIVE) {
+                 /* The resolve can blend two markers into a third index. */
+                 exit_probe_single_sample = !g_frame_tgt && msaa && g_aa > 1;
+@@ -11756,7 +11981,11 @@ int main(int argc, char **argv)
+                 dos_exit_palette(r, clock - exit_started);
+             }
+         }
+-        if (g_sim_ok && g_world && g_sim.over && exit_fade_level() >= 1.0f) {
++        if (g_sim_ok && g_world && g_sim.over && (
++#ifdef MW2_OPENXR
++            g_vr ||
++#endif
++            exit_fade_level() >= 1.0f)) {
+             test_dump("over");   /* TEST hook */
+             write_results();
+             running = 0;
+@@ -12211,6 +12440,10 @@ int main(int argc, char **argv)
+         }
+         perf_mark(0);
+         dorcs_update();
++#ifdef MW2_OPENXR
++        if (g_vr) vr_scene(r, &v, w, h);
++        else
++#endif
+         if (dorcs_world(r, &v, w, h, g_frame_tgt)) ;
+         else if (g_world && g_satmap && g_pl_ok && g_hud && g_sim_ok) {   /* the satellite map: no 3D picture - the view wiped to the
+                                                                           * ground colour (sat_draw draws the map in the HUD pass) */
+@@ -13676,6 +13909,15 @@ int main(int argc, char **argv)
+                 rb_target(0);
+             }
+         }
++#ifdef MW2_OPENXR
++        if (g_vr && g_vr_frame.smoke) {
++            static bool saved_hud;
++            if (!saved_hud && g_vr_frame.elapsed >= 10.f) {
++                vr_dump("mw2-vr-hud.ppm", w, h);
++                saved_hud = true;
++            }
++        }
++#endif
+         test_frame(w, h);   /* TEST hook (tests/sequences) */
+         if (g_auto_on && (g_world || mw2_development_env("MW2_TEST_VIEWER")) && (g_auto_elapsed += g_auto_dt) >= g_auto_secs) {
+             test_dump("final");   /* TEST hook */
