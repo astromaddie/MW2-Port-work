@@ -1,0 +1,19 @@
+From fcfbb061574187a327240b60a2b9c6c2604bc9ee Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 00:27:43 +0900
+Subject: [PATCH] Record 2160 per eye results on Steam Frame
+
+---
+ docs/STEAM_FRAME.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index fc44a32..e6a3727 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -79,3 +79,5 @@ The stereo DOS shader now compiles out the original-resolution shading branches.
+ I raised the shortcut to 2064 × 2064 per eye at 120 Hz. With `MW2_VR_SMOKE=1 MW2_VR_PERF_ONLY=1`, YELLSCN1 went from 118.62 to 119.87 stereo fps during the steady window of the 12-second run. In the Turnip trace, median application GPU time in the last second of the rear-view segment fell from 9.64 ms to 2.54 ms. Submission work at p95 fell from 9.75 ms to 1.50 ms. At the same setting, CYANSCN1 ran at 119.75 fps, PINKSCN1 ran at 119.87 fps, and Mission Select launched Silent Thunder.
+ 
+ I compared the old and new shaders by reading back the direct OpenXR eye images at 2064 × 2064. All 4,260,096 pixels per eye matched in the fixed front and rear views of YELLSCN1.
++
++I raised the Frame shortcut to 2160 × 2160 per eye at 120 Hz after repeating the 12-second runs. YELLSCN1 and CYANSCN1 each delivered 119.87 stereo fps in the steady window. PINKSCN1 delivered 119.75 fps. YELLSCN1 took 1.50 ms at p95 for CPU-side submission and the last second of the rear-view segment took 2.84 ms at median on the application GPU command buffer. Mission Select launched TNW1SCN1 and averaged 119.12 stereo fps across the measured window, including the transition.
