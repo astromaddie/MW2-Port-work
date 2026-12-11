@@ -1,0 +1,19 @@
+From 6375be7ce2f871f09a91b0635e60f83b03edf69d Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 00:45:31 +0900
+Subject: [PATCH] Keep Frame build scripts executable from WSL
+
+---
+ .gitattributes | 3 +++
+ 1 file changed, 3 insertions(+)
+ create mode 100644 .gitattributes
+
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..54d491e
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,3 @@
++/scripts/build_frame_sdl.sh text eol=lf
++/scripts/launch_frame_vr.sh text eol=lf
++/scripts/steam_frame_sdl.patch text eol=lf
