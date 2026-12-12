@@ -1,0 +1,805 @@
+From 9eb05de1f62833f1aedc31de5f407277d7a8be74 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 15:23:34 +0900
+Subject: [PATCH] Add wrist aiming, pilot controls and optional persistent
+ throttle on Frame
+
+---
+ design/.gitignore     |   1 +
+ design/cockpit.py     | 185 ++++++++++++++++++++++++++++++++++++++++++
+ docs/STEAM_FRAME.md   |  19 ++++-
+ src/xr_game.c         |  92 ++++++++++++++++++++-
+ src/xr_game.h         |   4 +-
+ src/xr_menus.c        |  42 ++++++++--
+ src/xr_menus.h        |   2 +-
+ src/xr_pilot.h        | 120 +++++++++++++++++++++++++++
+ tests/test_xr_pilot.c |  73 +++++++++++++++++
+ tools/glview.c        |  24 ++++--
+ 10 files changed, 545 insertions(+), 17 deletions(-)
+ create mode 100644 design/.gitignore
+ create mode 100644 design/cockpit.py
+ create mode 100644 src/xr_pilot.h
+ create mode 100644 tests/test_xr_pilot.c
+
+diff --git a/design/.gitignore b/design/.gitignore
+new file mode 100644
+index 0000000..b44ef38
+--- /dev/null
++++ b/design/.gitignore
+@@ -0,0 +1 @@
++/*.png
+diff --git a/design/cockpit.py b/design/cockpit.py
+new file mode 100644
+index 0000000..a06a33b
+--- /dev/null
++++ b/design/cockpit.py
+@@ -0,0 +1,185 @@
++"""Standalone cockpit study. Run blender -b --factory-startup -P design/cockpit.py."""
++import bpy as b, math as m, random, os
++from mathutils import Vector
++if not b.app.background:
++    raise RuntimeError("Run the study in a separate background session")
++b.ops.wm.read_factory_settings(use_empty=True)
++scene=b.context.scene
++scene.render.engine='CYCLES'
++scene.cycles.samples=5
++scene.cycles.use_denoising=True
++scene.cycles.max_bounces=3
++scene.render.resolution_x=1600
++scene.render.resolution_y=960
++scene.render.resolution_percentage=100
++scene.render.image_settings.file_format='PNG'
++scene.view_settings.view_transform='AgX'
++scene.view_settings.look='AgX - Medium High Contrast'
++scene.world=b.data.worlds.new("Sky")
++scene.world.color=(.15,.23,.32)
++root=None
++def mat(name,c,metal=0,light=0):
++    M=b.data.materials.new(name)
++    M.use_nodes=True
++    p=M.node_tree.nodes.get('Principled BSDF')
++    p.inputs['Base Color'].default_value=(*c,1)
++    p.inputs['Metallic'].default_value=metal
++    p.inputs['Roughness'].default_value=.43
++    if light:
++        p.inputs['Emission Color'].default_value=(*c,1)
++        p.inputs['Emission Strength'].default_value=light
++    return M
++black=mat("Recess",(.007,.012,.015))
++iron=mat("Steel",(.125,.166,.165),.65)
++slate=mat("Armor",(.051,.076,.085),.56)
++sage=mat("Sage",(.23,.285,.235),.42)
++silver=mat("Hardware",(.37,.4,.37),.8)
++ivory=mat("Stencil",(.76,.76,.59),.1,.24)
++amber=mat("Warning",(1,.45,.058),0,2)
++green=mat("Phosphor",(.15,1,.49),0,2.3)
++dim=mat("Grid",(.033,.31,.15),0,.8)
++screen=mat("Glass",(.003,.034,.025),.12,.28)
++red=mat("Cover",(.62,.035,.016),.33)
++ochre=mat("Caution",(.86,.42,.043),.32)
++sky=mat("Dusk",(.97,.44,.19),0,1.2)
++stone=[mat("Rock",c) for c in [(.145,.095,.085),(.32,.205,.15),(.56,.315,.193)]]
++def typeface(name):
++    path = os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts", name)
++    return b.data.fonts.load(path) if os.path.isfile(path) else None
++font=typeface("consolab.ttf")
++bold=typeface("arialbd.ttf")
++def part(o,M,at):
++    o.parent=root
++    o.location=at
++    if M:o.data.materials.append(M)
++    return o
++def box(x,y,z,w,h,d,M,be=.018,a=0):
++    b.ops.mesh.primitive_cube_add(size=1)
++    o=b.context.object
++    for v in o.data.vertices: v.co.x*=w;v.co.y*=h;v.co.z*=d
++    o.rotation_euler.z=a
++    if be:
++        mod=o.modifiers.new('Chamfer','BEVEL')
++        mod.width=min(be,w*.23,h*.23,d*.35)
++        mod.segments=2
++        mod.harden_normals=True
++        o.modifiers.new('Normal','WEIGHTED_NORMAL')
++    return part(o,M,(x,y,z))
++def cyl(x,y,z,r,h,M):
++    b.ops.mesh.primitive_cylinder_add(vertices=16,radius=r,depth=h)
++    return part(b.context.object,M,(x,y,z))
++def label(s,x,y,z,size,M=ivory,mono=False):
++    c=b.data.curves.new(s,'FONT')
++    c.align_x='CENTER';c.align_y='CENTER';c.body=s;c.size=size
++    face=font if mono else bold
++    if face: c.font=face
++    o=b.data.objects.new(s,c);scene.collection.objects.link(o)
++    return part(o,M,(x,y,z))
++def line(points,z,M,r=.0025):
++    c=b.data.curves.new('Trace','CURVE');c.dimensions='3D';c.bevel_depth=r;c.bevel_resolution=0
++    sp=c.splines.new('POLY');sp.points.add(len(points)-1)
++    for p,(x,y) in zip(sp.points,points):p.co=(x,y,z,1)
++    o=b.data.objects.new('Trace',c);scene.collection.objects.link(o);part(o,M,(0,0,0))
++def key(x,y,w,s,on=False):
++    box(x,y,.026,w,.195,.065,black)
++    box(x,y,.071,w-.035,.157,.063,iron if not on else sage)
++    box(x,y+.047,.104,w*.43,.012,.006,green if on else black,0)
++    label(s,x,y-.013,.105,.065 if len(s)<8 else .053,green if on else ivory)
++def panel(x,y,z,tilt,ang,num,title):
++    global root
++    root=b.data.objects.new(title,None);scene.collection.objects.link(root)
++    root.location=(x,y,z);root.rotation_euler=(m.radians(tilt),0,m.radians(ang))
++    box(0,0,-.202,1.78,1.73,.36,black,.085)
++    box(0,0,-.093,1.72,1.68,.18,iron,.065)
++    box(0,0,-.028,1.64,1.59,.057,slate,.052)
++    for X in [-.75,.75]:
++        for Y in [-.717,.717,0]:
++            cyl(X,Y,.002,.036,.017,black)
++            cyl(X,Y,.016,.026,.02,silver)
++            box(X,Y,.027,.04,.008,.002,black,0,.65)
++    box(-.57,.668,.005,.21,.119,.018,ochre)
++    label(num,-.57,.668,.016,.095,black,True)
++    label(title,.073,.67,.012,.094)
++    box(0,.575,.006,1.365,.009,.008,iron,0)
++    for i in range(3): box(.505+i*.069,.665,.009,.044,.059,.014,green if i==0 else iron)
++def glass():
++    box(0,.18,.02,1.38,.737,.105,black,.04)
++    box(0,.18,.072,1.29,.647,.017,screen)
++    for i in range(22):box(0,-.113+i*.028,.081,1.26,.001,.001,black,0)
++def ring(x,y,r):
++    line([(x+r*m.sin(i*m.pi/36),y+r*m.cos(i*m.pi/36)) for i in range(73)],.087,dim)
++panel(-1.97,-.54,.08,46,29,'01','Navigation')
++glass()
++for r in [.094,.182,.274]:ring(-.248,.179,r)
++for a in range(0,360,45):
++    t=m.radians(a)
++    line([(-.248,.179),(-.248+.284*m.cos(t),.179+.284*m.sin(t))],.086,dim)
++line([(-.29,.13),(-.248,.237),(-.206,.13),(-.248,.159),(-.29,.13)],.09,green,.005)
++for X,Y in [(-.12,.36),(-.425,.225),(-.391,.051)]:
++    box(X,Y,.089,.028,.028,.004,amber,0,.78)
++for i,(s,S) in enumerate([('NAV  03',.111),('1.84 km',.10),('RNG  2 km',.081),('HDG  246',.078)]):
++    label(s,.331,.388-.138*i,.09,S,green if i<2 else dim,True)
++for i,s in enumerate(['Range −','Map','Range +','Nav Point','Auto','Goals']):key((i%3-1)*.461,-.33-(i//3)*.25,.432,s,i==1)
++panel(1.97,-.54,.08,46,-29,'03','Fire Control')
++glass()
++for i,s in enumerate(['ER Laser','PPC','LRM 10','Gauss']):
++    y=.395-.144*i
++    label('0'+str(i+1),-.536,y,.091,.089,dim,True)
++    label(s,-.219,y,.091,.086,green,True)
++    for k in range(10):box(.107+.035*k,y,.092,.023,.052,.007,(amber if i==1 else green) if k<[9,5,7,9][i] else dim,0)
++    label('ABCD'[i],.535,y,.092,.093,green,True)
++for i,s in enumerate(['Group 1','Group 2','Group 3','Cycle','Link','Zoom']):key((i%3-1)*.461,-.33-(i//3)*.25,.432,s,i in (0,4))
++panel(0,0,.02,40,0,'02','Systems')
++box(0,.392,.018,1.376,.268,.071,black)
++for i in range(19):box(-.595+.066*i,.413,.061,.046,.087,.017,green if i<8 else amber if i<12 else iron)
++label('HEAT   063%         CORE  ONLINE',0,.317,.066,.068,green,True)
++key(-.452,.086,.434,'Status',True);key(0,.086,.434,'Comms');key(.452,.086,.434,'Power')
++for i,s in enumerate(['Override','Eject']):
++    x=(i-.5)*.685
++    box(x,-.39,.024,.634,.53,.073,black)
++    box(x,-.39,.065,.576,.47,.066,iron)
++    for j in range(10):
++        for y in (-.59,-.19):box(x-.243+.054*j,y,.104,.048,.051,.013,ochre if j%2 else black,0,-.29)
++    box(x,-.39,.142,.506,.304,.116,red if i else slate,.04)
++    label(s,x,-.388,.203,.094)
++    for j in [-1,1]:box(x+.194*j,-.249,.2,.065,.07,.04,silver)
++root=None
++box(0,1.13,-.48,5.84,.37,1.25,black)
++for x in [-1,1]:
++    box(2.04*x,-.54,-.79,2.15,1.65,.51,black,.06,-x*.506)
++    box(3.23*x,-.6,-.23,.48,2.5,1.68,slate,.08)
++    box(2.18*x,.74,.165,2.27,.6,.83,black,.04,-x*.506)
++    box(3.25*x,.49,.54,.53,1.23,2.07,slate,.13)
++    box(3.25*x,.179,.98,.365,.66,1.056,iron,.062)
++    for j in range(8):box(3.25*x,-.162,.62+j*.098,.285,.068,.039,black)
++    o=box(3.32*x,1.23,2.95,.243,.43,5,iron,.046)
++    o.rotation_euler.y=-x*.33
++    box(x*1.84,1.59,.75,2.36,.471,.159,black,.067)
++box(0,1.75,-.57,6,.86,2.4,black,.10)
++box(0,1.5,.625,2,.57,.152,iron,.052)
++box(0,-.88,-1.04,7,3.2,.4,slate)
++box(0,.19,-.88,6.8,1.23,.64,black)
++box(0,1.43,.718,1.504,.35,.078,black)
++for i in range(26):box(-.64+.051*i,1.376,.763,.029,.18,.01,slate,0)
++box(0,26,5,100,.15,40,sky,0)
++box(0,15.5,-.47,65,26,.13,stone[1])
++random.seed(19)
++for j in range(30):
++    x=random.uniform(-19,19);y=random.uniform(9,23)
++    b.ops.mesh.primitive_ico_sphere_add(subdivisions=1,radius=1)
++    o=part(b.context.object,stone[int((y-9)/5)],(x,y,-.5))
++    o.scale=(random.uniform(2,6),2,random.uniform(.8,1.6)+abs(x)*.10)
++def light(at,c,en,w):
++    b.ops.object.light_add(type='AREA',location=at)
++    o=b.context.object;o.data.color=c;o.data.energy=en;o.data.shape='DISK';o.data.size=w
++    o.rotation_euler=(-Vector(at)).to_track_quat('-Z','Y').to_euler()
++light((-3,-1,5),(1,.79,.57),375,4)
++light((2,-2,3),(.52,.76,1),230,3)
++light((1,3,4),(1,.48,.205),680,4)
++b.ops.object.camera_add()
++cam=scene.camera=b.context.object
++for name,pos,look,lens in [('Inward-Pilot',(0,-4.24,2.63),(0,.19,.39),22),('Inward-Layout',(0,-2.95,6.4),(0,-.23,.10),32),('Inward-Navigation',(-.44,-2.93,2.64),(-1.97,-.54,.08),43)]:
++    cam.location=pos;cam.data.lens=lens
++    cam.rotation_euler=(Vector(look)-Vector(pos)).to_track_quat('-Z','Y').to_euler()
++    scene.render.filepath=os.path.join(os.path.dirname(os.path.abspath(__file__)), name + '.png')
++    b.ops.render.render(write_still=True)
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 003f46b..70b85cc 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -19,8 +19,25 @@ Use the DOS installation and original CD as described in [Game Folder Setup](../
+ | D-Pad Left / Right / Up | Previous target / next nav point / objectives |
+ | Right Menu | Open or close the pause menu |
+ | Left View | Hold for one second to recenter the seated view |
++| Right Grip | Hold for motion aim in Hybrid, hold to reposition in Motion |
++| Left Grip | Stop in Persistent throttle mode |
++| Left Stick Click | Turn the legs to match the torso |
++| Right Stick Click | Center the torso and level the aim |
++| B | Target the nearest enemy |
++| D-Pad Down | Select the contact under the reticle |
++
++In Mission Select, D-pad left and right changes the list and up and down selects a mission. A opens the briefing and launches from there. Pointing at a row and pressing the right trigger also selects it. The pause menu has Resume Mission, Restart Mission, Mission Select, Game Options and Pilot Controls. Use B or a short View press to go back.
++
++### Pilot Controls
++
++Open Pilot Controls in the pause menu. D-pad up and down choose a row, left and right change it, and B goes back. A or a trigger click on a row advances its value. I share the settings across all three games through SDL's preferences folder, normally `~/.local/share/MechWarrior/Frame/pilot.toml`.
++
++Hybrid starts with stick aiming. Let go of the stick to keep the current angle. Hold the right grip and rotate your wrist for smaller adjustments. Release it to rest your hand. Motion reverses the grip behaviour so you can aim continuously. Classic keeps the original stick behaviour for this port. I set motion sensitivity to 75% and smoothing to 25 ms by default.
++
++Direct throttle follows the stick. Persistent throttle holds speed demand when you let go. To reverse, pull back to zero, release the stick, then pull back again. Left grip cuts throttle, and the mech slows according to its usual handling.
++
++I ran `cc -std=c99 -Isrc tests/test_xr_pilot.c -lm -o /tmp/test-pilot && /tmp/test-pilot` at simulated rates of 60, 90 and 120 Hz. A 20° wrist turn across the angle wrap with an 8° downward tilt requested 15° right and 6° down at each rate. The test also checks grip release, tracking loss, stick centering and the zero throttle detent.
+ 
+-In Mission Select, D-pad left and right changes the list and up and down selects a mission. A opens the briefing and launches from there. Pointing at a row and pressing the right trigger also selects it. The pause menu has Resume Mission, Restart Mission, Mission Select, and Game Options. Use B or a short View press to go back.
+ 
+ ## Build
+ 
+diff --git a/src/xr_game.c b/src/xr_game.c
+index 8f6a00d..eee8e64 100644
+--- a/src/xr_game.c
++++ b/src/xr_game.c
+@@ -8,6 +8,48 @@
+ #include <stdlib.h>
+ #include <time.h>
+ 
++pilot_settings pilot = PILOT_DEFAULTS;
++
++static const char pilot_format[] =
++    "[vr]\naim_mode = %d\nmotion_sensitivity = %d\nmotion_smoothing_ms = %d\n"
++    "stick_speed = %d\npersistent_throttle = %d\n";
++
++static bool pilot_path(char *path, size_t size)
++{
++    char *dir = SDL_GetPrefPath("MechWarrior", "Frame");
++    if (!dir) return false;
++    int n = snprintf(path, size, "%spilot.toml", dir);
++    SDL_free(dir);
++    return n > 0 && (size_t)n < size;
++}
++
++static void pilot_load(void)
++{
++    char path[1024];
++    if (!pilot_path(path, sizeof path)) return;
++    FILE *f = fopen(path, "r");
++    if (!f) return;
++    pilot_settings p;
++    if (fscanf(f, pilot_format, &p.mode, &p.sensitivity, &p.smoothing,
++               &p.stick_speed, &p.persistent) == 5 && pilot_valid(p)) pilot = p;
++    fclose(f);
++}
++
++void pilot_save(void)
++{
++    char path[1024], tmp[1032];
++    if (!pilot_path(path, sizeof path)) return;
++    snprintf(tmp, sizeof tmp, "%s.tmp", path);
++    FILE *f = fopen(tmp, "w");
++    if (f) {
++        int n = fprintf(f, pilot_format, pilot.mode, pilot.sensitivity, pilot.smoothing,
++                        pilot.stick_speed, pilot.persistent);
++        if (fclose(f) == 0 && n > 0 && rename(tmp, path) == 0) return;
++        remove(tmp);
++    }
++    fprintf(stderr, "[openxr] Could not save pilot settings to %s\n", path);
++}
++
+ #define FRAME_PROFILE "/interaction_profiles/valve/frame_controller_valve"
+ #define FRAME_EXTENSION "XR_VALVE_frame_controller_interaction"
+ 
+@@ -67,6 +109,7 @@ struct mw2_xr_game {
+     XrInstance instance;
+     XrSystemId system;
+     XrSession session;
++    pilot_state wrist;
+     XrSpace local, pointer_space;
+     XrActionSet actions;
+     XrAction buttons[VR_BUTTON_COUNT], sticks[2], pointer;
+@@ -104,6 +147,7 @@ mw2_xr_game *mw2_xr_new(void)
+ {
+     mw2_xr_game *xr = calloc(1, sizeof *xr);
+     if (xr) {
++        pilot_load();
+         if (!SDL_GetHint(SDL_HINT_OPENXR_LIBRARY))
+             SDL_SetHint(SDL_HINT_OPENXR_LIBRARY, "libopenxr_loader.so.1");
+         xr->smoke = getenv("MW2_VR_SMOKE") != NULL;
+@@ -155,7 +199,11 @@ static bool setup_input(mw2_xr_game *xr)
+         [VR_UP] = {"up", "Menu Up", "/user/hand/left/input/dpad_up/click"},
+         [VR_DOWN] = {"down", "Menu Down", "/user/hand/left/input/dpad_down/click"},
+         [VR_MENU] = {"pause", "Pause Menu", "/user/hand/right/input/menu/click"},
+-        [VR_RECENTER] = {"view", "Back or Recenter", "/user/hand/left/input/view/click"}
++        [VR_RECENTER] = {"view", "Back or Recenter", "/user/hand/left/input/view/click"},
++        [VR_ALIGN] = {"align", "Align Legs", "/user/hand/left/input/thumbstick/click"},
++        [VR_CENTER] = {"center", "Center Torso", "/user/hand/right/input/thumbstick/click"},
++        [VR_PRECISION] = {"precision", "Motion Aim", "/user/hand/right/input/squeeze/value"},
++        [VR_STOP] = {"stop", "Stop Throttle", "/user/hand/left/input/squeeze/value"}
+     };
+     const XrActionSetCreateInfo set = {
+         .type = XR_TYPE_ACTION_SET_CREATE_INFO, .actionSetName = "flight", .localizedActionSetName = "Flight"
+@@ -167,7 +215,8 @@ static bool setup_input(mw2_xr_game *xr)
+     };
+     if (!checked(xrCreateActionSet(xr->instance, &set, &xr->actions), "xrCreateActionSet")) return false;
+     for (int i = 0; i < VR_BUTTON_COUNT; ++i) {
+-        if (!action(xr, &xr->buttons[i], &bindings[i], XR_ACTION_TYPE_BOOLEAN_INPUT,
++        if (!action(xr, &xr->buttons[i], &bindings[i],
++                    i == VR_PRECISION || i == VR_STOP ? XR_ACTION_TYPE_FLOAT_INPUT : XR_ACTION_TYPE_BOOLEAN_INPUT,
+                     buttons[i].name, buttons[i].label, buttons[i].path)) return false;
+     }
+     if (!action(xr, &xr->sticks[0], &bindings[VR_BUTTON_COUNT], XR_ACTION_TYPE_VECTOR2F_INPUT,
+@@ -309,6 +358,7 @@ static bool events(mw2_xr_game *xr)
+         if (!xr->focused) {
+             xr->input = (mw2_vr_input){0};
+             xr->armed = false;
++            xr->wrist = (pilot_state){0};
+             xr->view_down = xr->focused_since = 0;
+         }
+         if (state == XR_SESSION_STATE_READY) {
+@@ -336,9 +386,20 @@ static mw2_vr_input poll_input(mw2_xr_game *xr)
+     mw2_vr_input next = {0};
+     const XrActiveActionSet active = {.actionSet = xr->actions};
+     const XrActionsSyncInfo sync = {.type = XR_TYPE_ACTIONS_SYNC_INFO, .countActiveActionSets = 1, .activeActionSets = &active};
+-    if (!xr->focused || xrSyncActions(xr->session, &sync) != XR_SUCCESS) return next;
++    if (!xr->focused || xrSyncActions(xr->session, &sync) != XR_SUCCESS) {
++        xr->armed = false;
++        xr->wrist.anchored = false;
++        return next;
++    }
+     XrActionStateGetInfo get = {.type = XR_TYPE_ACTION_STATE_GET_INFO};
+     for (int i = 0; i < VR_BUTTON_COUNT; ++i) {
++        if (i == VR_PRECISION || i == VR_STOP) {
++            XrActionStateFloat grip = {.type = XR_TYPE_ACTION_STATE_FLOAT};
++            get.action = xr->buttons[i];
++            if (xrGetActionStateFloat(xr->session, &get, &grip) == XR_SUCCESS && grip.isActive)
++                next.held[i] = grip.currentState >= (xr->input.held[i] ? .35f : .60f);
++            continue;
++        }
+         XrActionStateBoolean value = {.type = XR_TYPE_ACTION_STATE_BOOLEAN};
+         get.action = xr->buttons[i];
+         if (xrGetActionStateBoolean(xr->session, &get, &value) == XR_SUCCESS && value.isActive)
+@@ -369,7 +430,9 @@ static mw2_vr_input poll_input(mw2_xr_game *xr)
+     }
+     if (!xr->armed) {
+         bool neutral = next.move_x == 0 && next.move_y == 0 && next.aim_x == 0 && next.aim_y == 0;
+-        for (int i = 0; i < VR_BUTTON_COUNT; ++i) neutral &= !next.held[i];
++        /* A relaxed grip must not block menu buttons or flight after focus returns. */
++        for (int i = 0; i < VR_BUTTON_COUNT; ++i)
++            if (i != VR_PRECISION && i != VR_STOP) neutral &= !next.held[i];
+         xr->armed = neutral;
+         return (mw2_vr_input){0};
+     }
+@@ -413,6 +476,10 @@ bool mw2_xr_blank_eyes(mw2_xr_game *xr)
+ 
+ void mw2_xr_menu(mw2_xr_game *xr, bool active)
+ {
++    if (active != xr->menu_active) {
++        xr->wrist.anchored = false;
++        xr->armed = false;
++    }
+     if (active && (!xr->menu_active || !xr->menu_anchored)) {
+         xr->menu_panel = menu_pose(xr);
+         xr->menu_anchored = true;
+@@ -551,6 +618,7 @@ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+     for (int i = 0; i < MW2_XR_EYES; ++i) xr->views[i] = (XrView){.type = XR_TYPE_VIEW};
+     if (!checked(xrLocateViews(xr->session, &locate, &state, MW2_XR_EYES, &count, xr->views), "xrLocateViews")) return -2;
+     if (count != MW2_XR_EYES || ((state.viewStateFlags & valid_poses) != valid_poses && !xr->smoke)) {
++        xr->wrist.anchored = false;
+         xr->last_time = 0;
+         return end_frame(xr, 0, NULL) ? 0 : -2;
+     }
+@@ -599,6 +667,22 @@ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+         .smoke = xr->smoke, .frame = xr->submitted
+     };
+     locate_eyes(xr, frame);
++    if (!xr->menu_active && xr->armed && !xr->smoke && !input.pressed[VR_RECENTER] &&
++        !input.pressed[VR_MENU] && !input.pressed[VR_CENTER] && pilot.mode != PILOT_CLASSIC &&
++        input.held[VR_PRECISION] == (pilot.mode == PILOT_HYBRID)) {
++        XrSpaceLocation aim = {.type = XR_TYPE_SPACE_LOCATION};
++        const XrSpaceLocationFlags flags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
++                                           XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
++        bool tracked = xrLocateSpace(xr->pointer_space, xr->local, xr->state.predictedDisplayTime,
++                                     &aim) == XR_SUCCESS && (aim.locationFlags & flags) == flags;
++        XrVector3f v = rotate(aim.pose.orientation, (XrVector3f){0, 0, -1});
++        const float deg = 57.2957795f;
++        pilot_motion(&xr->wrist, pilot, input.held[VR_PRECISION], tracked,
++                     atan2f(v.x, -v.z) * deg, atan2f(v.y, hypotf(v.x, v.z)) * deg,
++                     dt, &frame->input.motion_x, &frame->input.motion_y);
++    } else {
++        xr->wrist.anchored = false;
++    }
+     menu_pointer(xr, frame);
+     return 1;
+ }
+diff --git a/src/xr_game.h b/src/xr_game.h
+index 08deee4..3ea95f0 100644
+--- a/src/xr_game.h
++++ b/src/xr_game.h
+@@ -2,6 +2,7 @@
+ #define MW2_XR_GAME_H
+ 
+ #include <stdbool.h>
++#include "xr_pilot.h"
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+@@ -11,11 +12,12 @@ enum { MW2_XR_HUD_WIDTH = 1024, MW2_XR_HUD_HEIGHT = 768 };
+ typedef enum {
+     VR_FIRE, VR_GROUP_FIRE, VR_JUMP, VR_BACK, VR_WEAPON, VR_TARGET,
+     VR_INSPECT, VR_GROUP, VR_NAV, VR_PREV_TARGET, VR_UP, VR_DOWN,
+-    VR_MENU, VR_RECENTER, VR_BUTTON_COUNT
++    VR_MENU, VR_RECENTER, VR_ALIGN, VR_CENTER, VR_PRECISION, VR_STOP, VR_BUTTON_COUNT
+ } mw2_vr_button;
+ 
+ typedef struct {
+     float move_x, move_y, aim_x, aim_y, panel_x, panel_y;
++    float motion_x, motion_y;
+     bool pointing;
+     bool held[VR_BUTTON_COUNT], pressed[VR_BUTTON_COUNT];
+ } mw2_vr_input;
+diff --git a/src/xr_menus.c b/src/xr_menus.c
+index 5bb618b..1ba8b5d 100644
+--- a/src/xr_menus.c
++++ b/src/xr_menus.c
+@@ -116,6 +116,23 @@ vr_menu_result vr_menus_update(vr_menus *menu, prj_archive *archive, const mw2_v
+     const bool confirm = in->pressed[VR_JUMP];
+     const int hit = pointed_row(in);
+     switch (menu->page) {
++    case VR_MENU_PILOT: {
++        if (back) {
++            menu->page = VR_MENU_PAUSE;
++            menu->row = 4;
++            return VR_MENU_WAIT;
++        }
++        int delta = (int)in->pressed[VR_DOWN] - (int)in->pressed[VR_UP];
++        menu->row = (menu->row + 6 + delta) % 6;
++        bool pick = click && hit >= 0 && hit < 6;
++        if (pick) menu->row = hit;
++        int step = (int)in->pressed[VR_NAV] - (int)in->pressed[VR_PREV_TARGET];
++        if (confirm || pick || (step && menu->row != 5)) {
++            pilot_change(&pilot, menu->row, step ? step : 1);
++            pilot_save();
++        }
++        return VR_MENU_WAIT;
++    }
+     case VR_MENU_NONE:
+         return VR_MENU_WAIT;
+     case VR_MENU_MISSIONS: {
+@@ -147,12 +164,13 @@ vr_menu_result vr_menus_update(vr_menus *menu, prj_archive *archive, const mw2_v
+         *chosen = scene(menu->group, menu->scene);
+         return VR_MENU_PLAY;
+     case VR_MENU_PAUSE:
+-        menu->row = move(menu->row, 4, in);
+-        if (click && hit >= 0 && hit < 4) menu->row = hit;
++        menu->row = move(menu->row, 5, in);
++        if (click && hit >= 0 && hit < 5) menu->row = hit;
+         if (back || ((confirm || (click && hit == 0)) && menu->row == 0)) return VR_MENU_RESUME;
+-        if (!confirm && !(click && hit >= 0 && hit < 4)) return VR_MENU_WAIT;
++        if (!confirm && !(click && hit >= 0 && hit < 5)) return VR_MENU_WAIT;
+         if (menu->row == 1) { *chosen = current; return VR_MENU_PLAY; }
+         if (menu->row == 3) return VR_MENU_OPTIONS;
++        if (menu->row == 4) { menu->page = VR_MENU_PILOT; menu->row = 0; return VR_MENU_WAIT; }
+         menu->page = VR_MENU_MISSIONS;
+         return VR_MENU_WAIT;
+     case VR_MENU_RESULT:
+@@ -224,6 +242,20 @@ void vr_menus_draw(vr_menus *menu, hud *canvas, const mw2_vr_input *in)
+     hud_rect(canvas, 0, 0, 640, 480, background);
+     hud_rect(canvas, LIST_X, 74, LIST_W, 1, muted);
+     switch (menu->page) {
++    case VR_MENU_PILOT: {
++        hud_text(canvas, LIST_X, 25, "Pilot Controls", accent);
++        for (int i = 0; i < 6; ++i) {
++            char label[64];
++            pilot_label(label, sizeof label, i, pilot);
++            draw_row(canvas, i, label, i == menu->row, hit == i);
++        }
++        const char *hint = pilot.mode == PILOT_MOTION ? "Hold Right Grip to Reposition Your Hand" :
++                           pilot.mode == PILOT_HYBRID ? "Hold Right Grip for Motion Aim" : "Stick Aiming";
++        hud_text(canvas, LIST_X, 376, hint, muted);
++        if (pilot.persistent) hud_text(canvas, LIST_X, 400, "Left Grip Stops the Throttle", muted);
++        hud_text(canvas, LIST_X, 439, "D-Pad: Adjust    A: Change    B: Back", muted);
++        break;
++    }
+     case VR_MENU_MISSIONS: {
+         hud_text(canvas, LIST_X, 20, "Mission Select", accent);
+         for (int i = 0; i < GROUPS; ++i) {
+@@ -247,9 +279,9 @@ void vr_menus_draw(vr_menus *menu, hud *canvas, const mw2_vr_input *in)
+         hud_text(canvas, LIST_X, 437, "D-Pad: Scroll   A: Launch   B: Back", muted);
+         break;
+     case VR_MENU_PAUSE: {
+-        static const char *const choices[] = {"Resume Mission", "Restart Mission", "Mission Select", "Game Options"};
++        static const char *const choices[] = {"Resume Mission", "Restart Mission", "Mission Select", "Game Options", "Pilot Controls"};
+         hud_text(canvas, LIST_X, 25, "Mission Paused", accent);
+-        for (int i = 0; i < 4; ++i) draw_row(canvas, i, choices[i], i == menu->row, i == hit);
++        for (int i = 0; i < 5; ++i) draw_row(canvas, i, choices[i], i == menu->row, i == hit);
+         hud_text(canvas, LIST_X, 437, "D-Pad: Choose   A: Select   B: Resume", muted);
+         break;
+     }
+diff --git a/src/xr_menus.h b/src/xr_menus.h
+index f640940..4b1070b 100644
+--- a/src/xr_menus.h
++++ b/src/xr_menus.h
+@@ -4,7 +4,7 @@
+ #include "hud.h"
+ #include "xr_game.h"
+ 
+-typedef enum { VR_MENU_NONE, VR_MENU_MISSIONS, VR_MENU_BRIEFING, VR_MENU_PAUSE, VR_MENU_RESULT } vr_menu_page;
++typedef enum { VR_MENU_NONE, VR_MENU_MISSIONS, VR_MENU_BRIEFING, VR_MENU_PAUSE, VR_MENU_RESULT, VR_MENU_PILOT } vr_menu_page;
+ typedef enum { VR_MENU_WAIT, VR_MENU_RESUME, VR_MENU_PLAY, VR_MENU_OPTIONS } vr_menu_result;
+ 
+ typedef struct {
+diff --git a/src/xr_pilot.h b/src/xr_pilot.h
+new file mode 100644
+index 0000000..29a4548
+--- /dev/null
++++ b/src/xr_pilot.h
+@@ -0,0 +1,120 @@
++#ifndef XR_PILOT_H
++#define XR_PILOT_H
++#include <math.h>
++#include <stdbool.h>
++#include <stdio.h>
++
++/* Settings are shared across the three titles. Flight state belongs to one session. */
++enum { PILOT_HYBRID, PILOT_MOTION, PILOT_CLASSIC };
++typedef struct {
++    int mode, sensitivity, smoothing, stick_speed, persistent;
++} pilot_settings;
++#define PILOT_DEFAULTS { PILOT_HYBRID, 75, 25, 100, 0 }
++extern pilot_settings pilot;
++void pilot_save(void);
++
++typedef struct {
++    float yaw, pitch, pending_x, pending_y;
++    bool anchored, detent;
++} pilot_state;
++
++static inline bool pilot_valid(pilot_settings p)
++{
++    return p.mode >= 0 && p.mode <= PILOT_CLASSIC &&
++        p.sensitivity >= 25 && p.sensitivity <= 200 && p.sensitivity % 25 == 0 &&
++        p.smoothing >= 0 && p.smoothing <= 100 && p.smoothing % 25 == 0 &&
++        p.stick_speed >= 25 && p.stick_speed <= 150 && p.stick_speed % 25 == 0 &&
++        (p.persistent == 0 || p.persistent == 1);
++}
++
++static inline void pilot_change(pilot_settings *p, int row, int step)
++{
++    switch (row) {
++    case 0: p->mode = (p->mode + 3 + step) % 3; break;
++    case 1: p->sensitivity = 25 + (p->sensitivity - 25 + 200 + step * 25) % 200; break;
++    case 2: p->smoothing = (p->smoothing + 125 + step * 25) % 125; break;
++    case 3: p->stick_speed = 25 + (p->stick_speed - 25 + 150 + step * 25) % 150; break;
++    case 4: p->persistent = !p->persistent; break;
++    case 5: *p = (pilot_settings)PILOT_DEFAULTS; break;
++    }
++}
++
++static inline void pilot_label(char *s, size_t n, int row, pilot_settings p)
++{
++    const char *modes[] = {"Hybrid", "Motion", "Classic"};
++    switch (row) {
++    case 0: snprintf(s, n, "Aiming   %s", modes[p.mode]); break;
++    case 1: snprintf(s, n, "Motion Sensitivity   %d%%", p.sensitivity); break;
++    case 2: snprintf(s, n, "Motion Smoothing   %d ms", p.smoothing); break;
++    case 3: snprintf(s, n, "Stick Speed   %d%%", p.stick_speed); break;
++    case 4: snprintf(s, n, "Throttle   %s", p.persistent ? "Persistent" : "Direct"); break;
++    default: snprintf(s, n, "Restore Defaults"); break;
++    }
++}
++
++/* Aim in tracking space. The head, controller translation and wrist roll do
++ * not drive the torso. Throw away the old reference on every clutch edge. */
++static inline void pilot_motion(pilot_state *s, pilot_settings p, bool grip, bool tracked,
++                                float yaw, float pitch, float dt, float *x, float *y)
++{
++    *x = *y = 0;
++    bool active = p.mode == PILOT_MOTION ? !grip : p.mode == PILOT_HYBRID && grip;
++    if (!active || !tracked || !isfinite(yaw) || !isfinite(pitch) || fabsf(pitch) > 85 ||
++        !(dt > 0 && dt <= .0667f)) {
++        s->anchored = false;
++        s->pending_x = s->pending_y = 0;
++        return;
++    }
++    float dx = remainderf(yaw - s->yaw, 360.f), dy = pitch - s->pitch;
++    s->yaw = yaw;
++    s->pitch = pitch;
++    if (!s->anchored || fabsf(dx) > 30 || fabsf(dy) > 30) {
++        s->anchored = true;
++        s->pending_x = s->pending_y = 0;
++        return;
++    }
++    const float k = p.smoothing ? -expm1f(-dt * 1000.f / p.smoothing) : 1.f;
++    s->pending_x += dx * (p.sensitivity * .01f);
++    s->pending_y += dy * (p.sensitivity * .01f);
++    *x = k * s->pending_x;
++    *y = k * s->pending_y;
++    s->pending_x -= *x;
++    s->pending_y -= *y;
++}
++
++/* A held stick can brake to zero, but reversing requires a fresh push. */
++static inline float pilot_throttle(pilot_state *s, bool persistent, float old,
++                                   float axis, bool stop, float dt)
++{
++    if (!persistent) { s->detent = false; return axis; }
++    if (stop) { s->detent = true; return 0; }
++    if (axis == 0) s->detent = false;
++    if (s->detent) return 0;
++    float v = old + axis * dt;
++    if ((old > 0 && v <= 0) || (old < 0 && v >= 0)) {
++        s->detent = true;
++        return 0;
++    }
++    return fmaxf(-1.f, fminf(1.f, v));
++}
++
++static inline float pilot_stick(float v)
++{
++    return v * (.4f + .6f * fabsf(v));
++}
++
++static inline void pilot_aim(pilot_settings p, bool classic_position, bool center,
++                             float x, float y, float dx, float dy, float dt,
++                             float *pan, float *tilt)
++{
++    if (center) { *pan = *tilt = 0; return; }
++    if (p.mode == PILOT_CLASSIC) {
++        if (classic_position) { *pan = x; *tilt = -y; }
++        else { *pan += x * dt; *tilt -= y * dt; }
++        return;
++    }
++    const float rate = dt * .01f * p.stick_speed;
++    *pan += pilot_stick(x) * rate + dx / 90.f;
++    *tilt -= pilot_stick(y) * rate + dy / 60.f;
++}
++#endif
+diff --git a/tests/test_xr_pilot.c b/tests/test_xr_pilot.c
+new file mode 100644
+index 0000000..48a0428
+--- /dev/null
++++ b/tests/test_xr_pilot.c
+@@ -0,0 +1,73 @@
++/* cc -std=c99 -Isrc tests/test_xr_pilot.c -lm -o test-pilot && ./test-pilot */
++#include "xr_pilot.h"
++#include <assert.h>
++
++static void near_value(float x, float expected)
++{
++    assert(fabsf(x - expected) < .0001f);
++}
++
++static void sample(int hz)
++{
++    pilot_settings cfg = PILOT_DEFAULTS;
++    pilot_state state = {0};
++    float dt = 1.f / hz, x, y, pan = 0, tilt = 0;
++    for (int i = 0; i <= 2 * hz; ++i) {
++        float t = fminf(i * dt, 1);
++        pilot_motion(&state, cfg, true, true, remainderf(176 + 20*t, 360), -8*t, dt, &x, &y);
++        pilot_aim(cfg, true, false, 0, 0, x, y, dt, &pan, &tilt);
++    }
++    near_value(pan * 90, 15);
++    near_value(-tilt * 60, -6);
++    pilot_motion(&state, cfg, false, true, 90, 58, dt, &x, &y);
++    near_value(x, 0); near_value(y, 0);
++    pilot_motion(&state, cfg, true, true, 85, 52, dt, &x, &y);
++    near_value(x, 0); near_value(y, 0);
++    pilot_motion(&state, cfg, true, false, 84, 51, dt, &x, &y);
++    pilot_motion(&state, cfg, true, true, 76, 41, dt, &x, &y);
++    near_value(x, 0); near_value(y, 0);
++    pilot_motion(&state, cfg, true, true, 120, 41, dt, &x, &y);
++    near_value(x, 0);
++    pilot_aim(cfg, true, true, 1, 1, 5, 5, dt, &pan, &tilt);
++    near_value(pan, 0); near_value(tilt, 0);
++    for (int i = 0; i < hz; ++i) pilot_aim(cfg, true, false, .5f, 1, 0, 0, dt, &pan, &tilt);
++    pilot_aim(cfg, true, false, 0, 0, 0, 0, dt, &pan, &tilt);
++    near_value(pan, .35f); near_value(tilt, -1);
++    cfg.mode = PILOT_MOTION;
++    cfg.smoothing = 0;
++    pilot_motion(&state, cfg, true, true, 120, 41, dt, &x, &y);
++    pilot_motion(&state, cfg, false, true, 113, 41, dt, &x, &y);
++    near_value(x, 0);
++    pilot_motion(&state, cfg, false, true, 115, 41, dt, &x, &y);
++    near_value(x, 1.5f);
++    cfg.mode = PILOT_CLASSIC;
++    pilot_aim(cfg, true, false, 0, 0, x, y, dt, &pan, &tilt);
++    near_value(pan, 0); near_value(tilt, 0);
++    pilot_aim(cfg, false, false, 1, -1, x, y, dt, &pan, &tilt);
++    near_value(pan, dt); near_value(tilt, dt);
++    float v = 0;
++    for (int i = 0; i < hz; ++i) v = pilot_throttle(&state, true, v, .6f, false, dt);
++    near_value(pilot_throttle(&state, true, v, 0, false, dt), .6f);
++    for (int i = 0; i < hz; ++i) v = pilot_throttle(&state, true, v, -1, false, dt);
++    near_value(v, 0);
++    v = pilot_throttle(&state, true, v, 0, false, dt);
++    v = pilot_throttle(&state, true, v, -1, false, dt);
++    near_value(v, -dt);
++    near_value(pilot_throttle(&state, true, v, 1, true, dt), 0);
++    near_value(pilot_throttle(&state, true, 0, 1, false, dt), 0);
++    near_value(pilot_throttle(&state, false, 0, .5f, false, dt), .5f);
++    printf("%d Hz passed\n", hz);
++}
++
++int main(void)
++{
++    sample(60); sample(90); sample(120);
++    pilot_settings cfg = PILOT_DEFAULTS;
++    for (int i = 0; i < 6; ++i) {
++        for (int j = -13; j < 13; ++j) {
++            pilot_change(&cfg, i, j < 0 ? -1 : 1);
++            assert(pilot_valid(cfg));
++        }
++    }
++    assert(cfg.mode == PILOT_HYBRID && cfg.sensitivity == 75 && !cfg.persistent);
++}
+diff --git a/tools/glview.c b/tools/glview.c
+index a835c6a..128eabe 100644
+--- a/tools/glview.c
++++ b/tools/glview.c
+@@ -241,6 +241,7 @@ static void vr_stop(int sig)
+     g_vr_stop = 1;
+ }
+ static mw2_vr_frame g_vr_frame;
++static pilot_state g_vr_drive;
+ static vr_menus g_vr_menu;
+ 
+ static int vr_held(const char *name)
+@@ -9751,7 +9752,13 @@ int main(int argc, char **argv)
+                 else if (in->pressed[VR_DOWN]) mm_key(SDLK_DOWN, 0);
+                 else if (in->pressed[VR_PREV_TARGET]) mm_key(SDLK_LEFT, 0);
+                 else if (in->pressed[VR_NAV]) mm_key(SDLK_RIGHT, 0);
+-            } else if (in->pressed[VR_UP]) g_show_objectives = !g_show_objectives;
++            } else if (g_sim_ok && g_pl_ok && !g_paused && !g_sim.player_unit.destroyed) {
++                if (in->pressed[VR_UP]) g_show_objectives = !g_show_objectives;
++                if (in->pressed[VR_ALIGN]) g_feet_to_torso = 1;
++                if (in->pressed[VR_CENTER]) g_feet_to_torso = 0;
++                bool nearest = in->pressed[VR_BACK] && in->held[VR_BACK];
++                if (nearest || in->pressed[VR_DOWN]) select_target(nearest ? TARGET_NEAREST : TARGET_RETICLE);
++            }
+             if (g_sfx) sfx_pause(g_sfx, !g_vr_frame.focused || g_mm_depth || g_paused);
+         }
+ #endif
+@@ -10482,9 +10489,14 @@ int main(int argc, char **argv)
+                         if (pr == 2 && g_im_dev.joy) { if (a != last_jth) { sth.val = a; cth = 1; } last_jth = a; }
+                     }
+ #ifdef MW2_OPENXR
+-                    if (g_vr && !controls_paused && g_vr_frame.focused) {
+-                        sp.val = g_vr_frame.input.aim_x;
+-                        st.val = -g_vr_frame.input.aim_y;
++                    if (g_vr && !g_mm_depth && !g_paused && g_vr_frame.focused) {
++                        const mw2_vr_input *stick = &g_vr_frame.input;
++                        sp.val = g_twist_dem / 90.f;
++                        st.val = -g_pitch_dem / 60.f;
++                        pilot_aim(pilot, true, stick->pressed[VR_CENTER],
++                                  stick->aim_x, stick->aim_y, stick->motion_x, stick->motion_y,
++                                  dt, &sp.val, &st.val);
++                        sp.vel = st.vel = 0;
+                         cp = ct = 1;
+                     }
+ #endif
+@@ -10499,7 +10511,9 @@ int main(int argc, char **argv)
+                     }
+ #ifdef MW2_OPENXR
+                     if (g_vr && !controls_paused && g_vr_frame.focused && !g_autopilot) {
+-                        g_throttle = g_dos_pilot_throttle = g_vr_frame.input.move_y;
++                        g_throttle = g_dos_pilot_throttle = pilot_throttle(&g_vr_drive, pilot.persistent,
++                            msim_dos_int ? g_dos_pilot_throttle : g_throttle,
++                            g_vr_frame.input.move_y, g_vr_frame.input.held[VR_STOP], dt);
+                         g_reverse = g_throttle < 0.f;
+                     }
+ #endif
