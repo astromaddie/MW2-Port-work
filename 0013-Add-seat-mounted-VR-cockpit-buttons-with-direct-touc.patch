@@ -1,0 +1,927 @@
+From 3ef603d406d7d5aff4278adffa91125fb4f033f3 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 15:51:17 +0900
+Subject: [PATCH] Add seat-mounted VR cockpit buttons with direct touch and
+ pointer controls
+
+---
+ docs/STEAM_FRAME.md     |  21 ++++-
+ src/xr_console.h        | 152 +++++++++++++++++++++++++++++++++
+ src/xr_console_art.h    | 178 ++++++++++++++++++++++++++++++++++++++
+ src/xr_game.c           | 185 +++++++++++++++++++++++++++++++++++++++-
+ src/xr_game.h           |   2 +
+ tests/test_xr_console.c |  80 +++++++++++++++++
+ tools/glview.c          | 111 ++++++++++++++++++++++++
+ 7 files changed, 723 insertions(+), 6 deletions(-)
+ create mode 100644 src/xr_console.h
+ create mode 100644 src/xr_console_art.h
+ create mode 100644 tests/test_xr_console.c
+
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 70b85cc..cafca8a 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -20,7 +20,7 @@ Use the DOS installation and original CD as described in [Game Folder Setup](../
+ | Right Menu | Open or close the pause menu |
+ | Left View | Hold for one second to recenter the seated view |
+ | Right Grip | Hold for motion aim in Hybrid, hold to reposition in Motion |
+-| Left Grip | Stop in Persistent throttle mode |
++| Left Grip | Point at a panel to interact, or squeeze away from panels to stop in Persistent throttle mode |
+ | Left Stick Click | Turn the legs to match the torso |
+ | Right Stick Click | Center the torso and level the aim |
+ | B | Target the nearest enemy |
+@@ -34,10 +34,27 @@ Open Pilot Controls in the pause menu. D-pad up and down choose a row, left and
+ 
+ Hybrid starts with stick aiming. Let go of the stick to keep the current angle. Hold the right grip and rotate your wrist for smaller adjustments. Release it to rest your hand. Motion reverses the grip behaviour so you can aim continuously. Classic keeps the original stick behaviour for this port. I set motion sensitivity to 75% and smoothing to 25 ms by default.
+ 
+-Direct throttle follows the stick. Persistent throttle holds speed demand when you let go. To reverse, pull back to zero, release the stick, then pull back again. Left grip cuts throttle, and the mech slows according to its usual handling.
++Direct throttle follows the stick. Persistent throttle holds speed demand when you let go. To reverse, pull back to zero, release the stick, then pull back again. Away from the panels, left grip cuts throttle, and the mech slows according to its usual handling.
+ 
+ I ran `cc -std=c99 -Isrc tests/test_xr_pilot.c -lm -o /tmp/test-pilot && /tmp/test-pilot` at simulated rates of 60, 90 and 120 Hz. A 20° wrist turn across the angle wrap with an 8° downward tilt requested 15° right and 6° down at each rate. The test also checks grip release, tracking loss, stick centering and the zero throttle detent.
+ 
++### Cockpit buttons
++
++Look down to see three panels fixed to the seat. Point the right controller at a button, hold the left grip, then click the right trigger. With persistent throttle, squeeze while pointing at the panel. Squeezing elsewhere keeps the brake engaged until release.
++
++For direct touch, bring the right controller toward a key without squeezing the left grip. The contact point sits 10 cm ahead along the aim ray. Pull back before pressing again. Both triggers stop firing while you interact. Release them before returning to combat.
++
++| Panel | Controls |
++| --- | --- |
++| Navigation | Change range, toggle the satellite map, advance to the next nav point, toggle autopilot or show objectives. |
++| Systems | Read heat and power state, open Status or Comms, and choose rows or Back. Hold Power or Override for 0.8 seconds. Hold Eject for 1.5 seconds. Moving off the key cancels a hold. |
++| Fire Control | Cycle selects the next weapon. Group 1, 2 and 3 assign it to a group. Link switches between chain and group fire. Zoom shows a magnified view on the right panel. |
++
++The side panels face inward by 29 degrees. Each panel uses a separate OpenXR quad and samples the same shared texture. Zoom crops the forward view from the left eye into a monitor visible to both eyes. It leaves the main view unchanged.
++
++Run `cc -std=c99 -Isrc tests/test_xr_console.c -lm -o /tmp/test-console && /tmp/test-console` to check presses and holds at 60, 90 and 120 Hz.
++
++On Frame, I tested CYANSCN1 with scripted controller poses and inputs. All 15 pointer clicks and one direct press registered. The run covered opening and closing the map, switching groups and entering and leaving Zoom. The runtime accepted five layers and six with Zoom. Physical reach, vibration and readability still need a wear test.
+ 
+ ## Build
+ 
+diff --git a/src/xr_console.h b/src/xr_console.h
+new file mode 100644
+index 0000000..685881f
+--- /dev/null
++++ b/src/xr_console.h
+@@ -0,0 +1,152 @@
++#ifndef XR_CONSOLE_H
++#define XR_CONSOLE_H
++#include <math.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Seat coordinates are in metres, +Y up and -Z forward. Drawing and contact
++ * use the same centre, orientation and key rectangles. */
++enum { CON_LEFT, CON_MIDDLE, CON_RIGHT, CON_PANELS };
++enum { CON_W = 384, CON_H = 352, CON_STRIDE = CON_W * CON_PANELS };
++#define CON_WIDTH .332f
++#define CON_HEIGHT .304f
++typedef struct { float x, y, z; } con_vec;
++typedef struct { con_vec p; float yaw, tilt; } con_mount;
++static const con_mount con_mounts[CON_PANELS] = {
++    {{-.384f, -.375f, -.444f},  .5061455f, .6108652f},
++    {{     0, -.390f, -.550f},          0, .6806784f},
++    {{ .384f, -.375f, -.444f}, -.5061455f, .6108652f}
++};
++
++typedef enum {
++    CON_NONE, CON_OUT, CON_MAP, CON_IN, CON_NAV, CON_AUTO, CON_GOALS,
++    CON_STATUS, CON_COMMS, CON_POWER, CON_OVERRIDE, CON_EJECT,
++    CON_GROUP1, CON_GROUP2, CON_GROUP3, CON_CYCLE, CON_LINK, CON_ZOOM,
++    CON_ROW1, CON_ROW2, CON_ROW3, CON_ROW4, CON_ROW5, CON_ROW6,
++    CON_ROW7, CON_ROW8, CON_ROW9, CON_BACK
++} con_action;
++typedef struct { int x, y, w, h; } con_rect;
++typedef struct {
++    int heading, nav, distance, range, bearing, heat, group, selected, page, rows;
++    bool enabled, map, autopilot, goals, shutdown, linked, override, zoom, startup, status, lit[9];
++    char weapon[4][14], row[10][22];
++    int number[10];
++} con_display;
++extern con_display con_live;
++
++typedef struct {
++    int panel, x, y;
++    float gap;
++    con_action key;
++} con_hit;
++
++typedef struct {
++    con_hit hit;
++    con_action active, ready;
++    float held;
++    bool contact, blocked, capture, brake, require_release;
++} con_control;
++
++static inline int con_count(int panel, const con_display *d)
++{
++    return panel != CON_MIDDLE ? 6 : d->page < 0 ? 5 : d->rows + 1;
++}
++
++static inline con_rect con_box(int panel, int i, const con_display *d)
++{
++    if (panel == CON_MIDDLE && d->page >= 0) {
++        if (i == d->rows) return (con_rect){106, 285, 172, 49};
++        if (d->rows <= 5) return (con_rect){24, 56 + i*45, 336, 41};
++        return (con_rect){20 + 174*(i%2), 56 + i/2*45, 170, 41};
++    }
++    if (panel == CON_MIDDLE) {
++        if (i >= 3) return (con_rect){24 + (i-3)*172, 237, 164, 88};
++        return (con_rect){20 + i*116, 151, 110, 58};
++    }
++    return (con_rect){20 + (i%3)*116, 210 + (i/3)*66, 110, 57};
++}
++
++static inline con_action con_key(int panel, int i, const con_display *d)
++{
++    if (panel == CON_MIDDLE && d->page >= 0)
++        return i == d->rows ? CON_BACK : (con_action)(CON_ROW1 + i);
++    return (con_action)((panel == CON_LEFT ? CON_OUT : panel == CON_RIGHT ? CON_GROUP1 : CON_STATUS) + i);
++}
++
++static inline con_vec con_local(int panel, con_vec a)
++{
++    const con_mount m = con_mounts[panel];
++    float s = sinf(m.yaw), c = cosf(m.yaw), t = sinf(m.tilt), b = cosf(m.tilt);
++    float z = s*a.x + c*a.z;
++    return (con_vec){c*a.x - s*a.z, b*a.y - t*z, t*a.y + b*z};
++}
++
++/* With the grip down intersect the controller ray. Otherwise use the
++ * fingertip, 10 cm down that ray, to press through a key's surface. */
++static inline con_hit con_pick(const con_display *d, con_vec origin, con_vec ray, bool pointer)
++{
++    con_hit best = {.panel = -1};
++    float near = 2;
++    for (int i = 0; i < CON_PANELS; ++i) {
++        const con_vec m = con_mounts[i].p;
++        con_vec o = con_local(i, (con_vec){origin.x-m.x, origin.y-m.y, origin.z-m.z});
++        con_vec v = con_local(i, ray);
++        if (v.z > -.08f || o.z < 0) continue;
++        float t = pointer ? -o.z/v.z : .10f;
++        float z = o.z + t*v.z;
++        if (t >= near || (!pointer && (z > .085f || z < -.05f))) continue;
++        float u = .5f + (o.x + t*v.x)/CON_WIDTH;
++        float w = .5f - (o.y + t*v.y)/CON_HEIGHT;
++        if (!(u >= 0 && u < 1 && w >= 0 && w < 1)) continue;
++        near = t;
++        best = (con_hit){i, (int)(u*CON_W), (int)(w*CON_H), z, CON_NONE};
++        for (int j = 0; j < con_count(i,d); ++j) {
++            con_rect r = con_box(i,j,d);
++            if (best.x >= r.x && best.x < r.x+r.w && best.y >= r.y && best.y < r.y+r.h) {
++                best.key = con_key(i,j,d);
++                break;
++            }
++        }
++    }
++    return best;
++}
++
++static inline float con_delay(con_action key)
++{
++    return key == CON_EJECT ? 1.5f : key == CON_POWER || key == CON_OVERRIDE ? .8f : 0;
++}
++
++static inline con_action con_step(con_control *s, con_hit h, bool pointer, bool down,
++                                  bool pressed, float dt)
++{
++    s->hit = h;
++    if (!down) s->require_release = false;
++    bool start = false;
++    if (pointer) {
++        s->contact = false;
++        s->ready = CON_NONE;
++        start = pressed && !s->require_release;
++    } else {
++        if (h.panel < 0 || h.gap > .022f) {
++            s->contact = false;
++            s->ready = h.key;
++        }
++        if (!s->require_release && h.key && h.key == s->ready && h.gap <= .004f && !s->contact) {
++            start = true;
++            s->contact = true;
++        }
++        down = s->contact;
++    }
++    if (!down || h.key != s->active || !(dt > 0 && dt < .1f)) {
++        s->active = CON_NONE;
++        s->held = 0;
++        s->blocked = false;
++    }
++    if (start && h.key && dt > 0 && dt < .1f) s->active = h.key;
++    if (!s->active || s->blocked) return CON_NONE;
++    s->held += dt;
++    if (s->held < con_delay(s->active)) return CON_NONE;
++    s->blocked = true;
++    return s->active;
++}
++#endif
+diff --git a/src/xr_console_art.h b/src/xr_console_art.h
+new file mode 100644
+index 0000000..5c918ca
+--- /dev/null
++++ b/src/xr_console_art.h
+@@ -0,0 +1,178 @@
++#ifndef XR_CONSOLE_ART_H
++#define XR_CONSOLE_ART_H
++#include "xr_console.h"
++#include <stdio.h>
++#include <string.h>
++
++/* A cockpit face is drawn only when its instruments or contact change.
++ * The compositor samples the last released atlas between updates. */
++typedef struct { uint32_t *pixels; } con_canvas;
++typedef struct {
++    con_display display;
++    int panel, x, y, progress;
++    con_action hover, down;
++} con_picture;
++
++#define C_BLACK 0x091216
++#define C_SEAM 0x162328
++#define C_FRAME 0x344448
++#define C_EDGE 0x63767a
++#define C_WHITE 0xe1e6d6
++#define C_GREEN 0x86ffb2
++#define C_DIM 0x397e63
++#define C_GOLD 0xffba4e
++
++static void con_pixel(con_canvas a, int x, int y, unsigned c)
++{
++    if ((unsigned)x < CON_W && (unsigned)y < CON_H)
++        a.pixels[y*CON_STRIDE+x] = 0xff000000u | ((c & 255) << 16) | (c & 0xff00) | (c >> 16);
++}
++static void con_fill(con_canvas a, int x, int y, int w, int h, unsigned c)
++{
++    for (int j=y; j<y+h; ++j)
++        for (int i=x; i<x+w; ++i) con_pixel(a,i,j,c);
++}
++static void con_bevel(con_canvas a, con_rect r, unsigned c, unsigned light, unsigned shadow)
++{
++    for (int i=0; i<r.h; ++i) {
++        int j = r.h-1-i, trim = i<5 ? 5-i : j<5 ? 5-j : 0;
++        int x = r.x + trim, w = r.w - trim*2;
++        con_fill(a,x,r.y+i,w,1,i<3 ? light : j<4 ? shadow : c);
++        con_fill(a,x,r.y+i,3,1,light);
++        con_fill(a,x+w-3,r.y+i,3,1,shadow);
++    }
++}
++static void con_ring(con_canvas a, int x, int y, int r, unsigned color)
++{
++    for (int i=-r; i<=r; ++i) {
++        int k=(int)roundf(sqrtf((float)(r*r-i*i)));
++        con_pixel(a,x+i,y+k,color); con_pixel(a,x+i,y-k,color);
++        con_pixel(a,x+k,y+i,color); con_pixel(a,x-k,y+i,color);
++    }
++}
++
++/* Five columns per glyph. Fixed-width labels keep changing numbers still. */
++static void con_text(con_canvas a, int x, int y, int k, const char *str, unsigned color)
++{
++    static const char symbols[]="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-+./:%<> ";
++    static const uint8_t glyph[][5] = {
++        {62,81,73,69,62},{0,66,127,64,0},{98,81,73,73,70},{34,65,73,73,54},{24,20,18,127,16},
++        {39,69,69,69,57},{62,73,73,73,50},{1,113,9,5,3},{54,73,73,73,54},{38,73,73,73,62},
++        {126,9,9,9,126},{127,73,73,73,54},{62,65,65,65,34},{127,65,65,65,62},{127,73,73,73,65},
++        {127,9,9,9,1},{62,65,73,73,122},{127,8,8,8,127},{0,65,127,65,0},{32,64,65,63,1},
++        {127,8,20,34,65},{127,64,64,64,64},{127,2,12,2,127},{127,4,8,16,127},{62,65,65,65,62},
++        {127,9,9,9,6},{62,65,81,33,94},{127,9,25,41,70},{38,73,73,73,50},{1,1,127,1,1},
++        {63,64,64,64,63},{31,32,64,32,31},{127,32,24,32,127},{99,20,8,20,99},{3,4,120,4,3},{97,81,73,69,67},
++        {32,84,84,84,120},{127,72,68,68,56},{56,68,68,68,40},{56,68,68,72,127},{56,84,84,84,24},
++        {8,126,9,1,2},{12,82,82,82,62},{127,8,4,4,120},{0,68,125,64,0},{32,64,68,61,0},
++        {127,16,40,68,0},{0,65,127,64,0},{124,4,24,4,120},{124,8,4,4,120},{56,68,68,68,56},
++        {124,20,20,20,8},{8,20,20,24,124},{124,8,4,4,8},{72,84,84,84,36},{4,63,68,64,32},
++        {60,64,64,32,124},{28,32,64,32,28},{60,64,48,64,60},{68,40,16,40,68},{12,80,80,80,60},{68,100,84,76,68},
++        {8,8,8,8,8},{8,8,62,8,8},{0,96,96,0,0},{64,32,16,8,4},{0,54,54,0,0},
++        {67,35,16,100,98},{8,20,34,65,0},{0,65,34,20,8},{0}
++    };
++    x -= (int)strlen(str)*3*k;
++    for (; *str; ++str,x+=6*k) {
++        const char *p=strchr(symbols,*str);
++        if (!p) continue;
++        for (int col=0; col<5; ++col)
++            for (int row=0; row<7; ++row)
++                if (glyph[p-symbols][col] & (1<<row)) con_fill(a,x+col*k,y+row*k,k,k,color);
++    }
++}
++
++static void con_draw(con_canvas a, int panel, const con_picture *pic)
++{
++    const con_display *d=&pic->display;
++    static const char *titles[]={"Navigation","Systems","Fire Control"};
++    static const char *names[]={"","Range -","Map","Range +","Next Nav","Auto","Goals",
++        "Status","Comms","Power","Override","Eject","Group 1","Group 2","Group 3","Cycle","Link","Zoom"};
++    char str[40];
++    con_fill(a,0,0,CON_W,CON_H,C_BLACK);
++    con_bevel(a,(con_rect){1,1,382,350},C_FRAME,0x879694,0x101b1d);
++    con_bevel(a,(con_rect){9,9,366,332},0x253438,C_SEAM,0x4b5d5e);
++    for(int i=0;i<4;i++) {
++        int x=i&1?365:18,y=i&2?330:20;
++        con_ring(a,x,y,6,C_BLACK); con_ring(a,x,y,5,C_EDGE);
++        con_fill(a,x-4,y-1,9,3,C_BLACK);
++    }
++    con_fill(a,32,18,42,25,C_GOLD);
++    snprintf(str,sizeof str,"0%d",panel+1);
++    con_text(a,53,24,2,str,C_BLACK);
++    con_text(a,194,21,3,panel==CON_MIDDLE && d->page>=0 ? (d->status ? "Status" : "Command") : titles[panel],C_WHITE);
++    for(int i=0;i<3;i++) con_fill(a,315+i*13,23,8,13,i==0 ? C_GREEN : C_EDGE);
++    if (panel != CON_MIDDLE || d->page<0) {
++        int height=panel==CON_MIDDLE ? 88 : 146;
++        con_bevel(a,(con_rect){21,53,342,height},0x09251e,C_BLACK,C_EDGE);
++        for(int i=62;i<47+height;i+=5) con_fill(a,30,i,324,1,0x0b3025);
++    }
++    if (panel==CON_LEFT) {
++        for(int r=20;r<=60;r+=20) con_ring(a,108,125,r,C_DIM);
++        con_fill(a,48,125,121,1,C_DIM); con_fill(a,108,65,1,121,C_DIM);
++        for(int j=0;j<10;j++) {
++            con_pixel(a,108+j,115+j*2,C_GREEN); con_pixel(a,108-j,115+j*2,C_GREEN);
++            con_pixel(a,108+j,116+j*2,C_GREEN); con_pixel(a,108-j,116+j*2,C_GREEN);
++        }
++        if (d->nav>=0) {
++            float ang=d->bearing*.01745329f;
++            int r=(int)fminf(55,55.f*d->distance/fmaxf(1,d->range));
++            con_fill(a,104+(int)(r*sinf(ang)),121-(int)(r*cosf(ang)),9,9,C_GOLD);
++            snprintf(str,sizeof str,"NAV %02d",d->nav+1);
++        } else strcpy(str,"NAV --");
++        con_text(a,263,71,3,str,C_GREEN);
++        if (d->nav>=0) snprintf(str,sizeof str,"%d m",d->distance); else strcpy(str,"-- m");
++        con_text(a,263,105,2,str,C_GREEN);
++        snprintf(str,sizeof str,"RNG %d m",d->range);
++        con_text(a,263,137,2,str,C_GREEN);
++        snprintf(str,sizeof str,"HDG %03d",d->heading);
++        con_text(a,263,166,2,str,C_GREEN);
++    } else if (panel==CON_MIDDLE && d->page<0) {
++        for (int i=0;i<20;i++)
++            con_fill(a,35+i*16,69,12,25,i*5>=d->heat ? C_FRAME : i<12 ? C_GREEN : i<16 ? C_GOLD : 0xf34b31);
++        snprintf(str,sizeof str,"HEAT %03d   CORE %s",d->heat,d->shutdown?"OFFLINE":d->startup?"STARTUP":"ONLINE");
++        con_text(a,192,108,2,str,d->shutdown ? C_GOLD : C_GREEN);
++    } else if (panel==CON_MIDDLE && !d->rows) {
++        con_text(a,192,143,3,"No wingmates",C_GOLD);
++    } else if (panel==CON_RIGHT) {
++        for(int i=0;i<4;i++) {
++            int y=68+32*i;
++            unsigned c=i==0 ? C_GREEN : 0x60b58b;
++            if (!d->weapon[i][0]) continue;
++            snprintf(str,sizeof str,"%02d",d->selected+i+1);
++            con_text(a,57,y,2,str,c);
++            con_text(a,181,y,2,d->weapon[i],c);
++            if (!i && d->group>=0) {
++                snprintf(str,sizeof str,"G%d",d->group+1);
++                con_text(a,317,y,2,str,C_GOLD);
++            }
++        }
++    }
++    for (int i=0; i<con_count(panel,d); ++i) {
++        con_rect r=con_box(panel,i,d);
++        con_action k=con_key(panel,i,d);
++        bool lit=(k>=CON_ROW1 && k<CON_BACK && d->lit[i]) || (k==CON_MAP && d->map) || (k==CON_AUTO && d->autopilot) || (k==CON_GOALS && d->goals) ||
++            (k==CON_ZOOM && d->zoom) || (k==CON_OVERRIDE && d->override) || (k==CON_LINK && d->linked) ||
++            (k>=CON_GROUP1 && k<=CON_GROUP3 && (int)k-CON_GROUP1==d->group);
++        bool hot=pic->hover==k, push=pic->down==k;
++        bool guard=k==CON_OVERRIDE || k==CON_EJECT;
++        con_fill(a,r.x,r.y,r.w,r.h,hot ? C_GOLD : C_BLACK);
++        if (guard) for(int j=0;j<9;j++) for(int y=0;y<2;y++)
++            con_fill(a,r.x+5+j*18,r.y+3+y*74,10,8,C_GOLD);
++        int m=guard?13:4;
++        unsigned base=k==CON_EJECT ? 0xb42d20 : hot ? 0x6f5933 : lit ? 0x335a51 : 0x435259;
++        con_bevel(a,(con_rect){r.x+4,r.y+m+(push?4:0),r.w-8,r.h-2*m},
++                  base,push ? C_SEAM : 0x94a39f,push ? C_EDGE : C_SEAM);
++        if (k<CON_ROW1) con_fill(a,r.x+r.w/2-17,r.y+m+7+(push?4:0),34,4,lit ? C_GREEN : C_SEAM);
++        const char *label= k==CON_BACK ? "Back" : k>=CON_ROW1 ? d->row[i] : names[k];
++        if (k==CON_POWER && d->shutdown) label="Start";
++        int scale=guard ? 3 : 2;
++        con_text(a,r.x+r.w/2,r.y+(r.h-7*scale)/2+(k<CON_ROW1?3:0)+(push?4:0),
++                 scale,label,lit ? C_GREEN : C_WHITE);
++        if (hot && pic->progress) con_fill(a,r.x+5,r.y+r.h-7,(r.w-10)*pic->progress/100,5,C_GOLD);
++    }
++    if (pic->panel==panel) {
++        con_ring(a,pic->x,pic->y,10,C_BLACK); con_ring(a,pic->x,pic->y,9,C_GOLD);
++        con_ring(a,pic->x,pic->y,8,C_GOLD); con_fill(a,pic->x-1,pic->y-1,3,3,C_WHITE);
++    }
++}
++#endif
+diff --git a/src/xr_game.c b/src/xr_game.c
+index eee8e64..b134c8f 100644
+--- a/src/xr_game.c
++++ b/src/xr_game.c
+@@ -1,4 +1,5 @@
+ #include "xr_game.h"
++#include "xr_console_art.h"
+ 
+ #include <openxr/openxr.h>
+ #include <SDL3/SDL.h>
+@@ -110,6 +111,12 @@ struct mw2_xr_game {
+     XrSystemId system;
+     XrSession session;
+     pilot_state wrist;
++    con_control console;
++    con_picture last_picture;
++    surface atlas;
++    bool atlas_valid;
++    XrAction click;
++    SDL_GPUTransferBuffer *upload;
+     XrSpace local, pointer_space;
+     XrActionSet actions;
+     XrAction buttons[VR_BUTTON_COUNT], sticks[2], pointer;
+@@ -208,7 +215,7 @@ static bool setup_input(mw2_xr_game *xr)
+     const XrActionSetCreateInfo set = {
+         .type = XR_TYPE_ACTION_SET_CREATE_INFO, .actionSetName = "flight", .localizedActionSetName = "Flight"
+     };
+-    XrActionSuggestedBinding bindings[VR_BUTTON_COUNT + 3];
++    XrActionSuggestedBinding bindings[VR_BUTTON_COUNT + 4];
+     XrInteractionProfileSuggestedBinding profile = {
+         .type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
+         .countSuggestedBindings = SDL_arraysize(bindings), .suggestedBindings = bindings
+@@ -225,6 +232,8 @@ static bool setup_input(mw2_xr_game *xr)
+                 "aim", "Aim Torso", "/user/hand/right/input/thumbstick") ||
+         !action(xr, &xr->pointer, &bindings[VR_BUTTON_COUNT + 2], XR_ACTION_TYPE_POSE_INPUT,
+                 "menu_pointer", "Menu Pointer", "/user/hand/right/input/aim/pose") ||
++        !action(xr, &xr->click, &bindings[VR_BUTTON_COUNT + 3], XR_ACTION_TYPE_VIBRATION_OUTPUT,
++                "console_click", "Console Click", "/user/hand/right/output/haptic") ||
+         !checked(xrStringToPath(xr->instance, FRAME_PROFILE, &profile.interactionProfile), "Frame interaction profile") ||
+         !checked(xrSuggestInteractionProfileBindings(xr->instance, &profile), "Frame suggested bindings"))
+         return false;
+@@ -241,6 +250,11 @@ static bool setup_input(mw2_xr_game *xr)
+ 
+ static void destroy_surfaces(mw2_xr_game *xr)
+ {
++    if (xr->atlas.images) SDL_DestroyGPUXRSwapchain(xr->gpu,xr->atlas.handle,xr->atlas.images);
++    if (xr->upload) SDL_ReleaseGPUTransferBuffer(xr->gpu,xr->upload);
++    xr->atlas = (surface){0};
++    xr->upload = NULL;
++    xr->atlas_valid = false;
+     for (int i = MW2_XR_SURFACES - 1; i >= 0; --i) {
+         surface *target = &xr->targets[i];
+         if (target->images) SDL_DestroyGPUXRSwapchain(xr->gpu, target->handle, target->images);
+@@ -314,6 +328,8 @@ static bool make_targets(mw2_xr_game *xr)
+     return create_surfaces(xr, views, format);
+ }
+ 
++static bool console_start(mw2_xr_game *xr);
++
+ bool mw2_xr_start(mw2_xr_game *xr, SDL_GPUDevice *gpu)
+ {
+     xr->gpu = gpu;
+@@ -331,9 +347,12 @@ bool mw2_xr_start(mw2_xr_game *xr, SDL_GPUDevice *gpu)
+     for (uint32_t i = 0; i < count; ++i) opaque |= modes[i] == XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+     if (!opaque) return false;
+     xr->ready_deadline = SDL_GetTicks() + 30000;
+-    return checked(SDL_CreateGPUXRSession(gpu, &session, &xr->session), "SDL_CreateGPUXRSession") &&
++    bool started = checked(SDL_CreateGPUXRSession(gpu, &session, &xr->session), "SDL_CreateGPUXRSession") &&
+            setup_input(xr) && checked(xrCreateReferenceSpace(xr->session, &space, &xr->local), "xrCreateReferenceSpace") &&
+            make_targets(xr);
++    if (started && !console_start(xr))
++        fprintf(stderr,"[openxr] console unavailable, keeping controller bindings\n");
++    return started;
+ }
+ 
+ static bool events(mw2_xr_game *xr)
+@@ -457,6 +476,142 @@ static XrVector3f rotate(XrQuaternionf q, XrVector3f v)
+     return (XrVector3f){r.x, r.y, r.z};
+ }
+ 
++con_display con_live;
++
++static void console_input(mw2_xr_game *xr, mw2_vr_frame *frame)
++{
++    con_control *s = &xr->console;
++    mw2_vr_input *in = &frame->input;
++    const bool grip = in->held[VR_STOP];
++    const bool trigger = in->held[VR_FIRE];
++    const bool enabled = xr->atlas.handle && con_live.enabled && xr->armed && xr->focused &&
++        !xr->menu_active && !in->pressed[VR_RECENTER] && !in->pressed[VR_MENU];
++    if (!enabled) {
++        *s = (con_control){.hit.panel = -1, .require_release = trigger};
++        return;
++    }
++    XrSpaceLocation loc = {.type = XR_TYPE_SPACE_LOCATION};
++    const XrSpaceLocationFlags valid = XR_SPACE_LOCATION_POSITION_TRACKED_BIT |
++        XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT |
++        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
++    con_hit h = {.panel=-1};
++    if (xrLocateSpace(xr->pointer_space, xr->local, xr->state.predictedDisplayTime, &loc) == XR_SUCCESS &&
++            (loc.locationFlags & valid) == valid) {
++        const XrQuaternionf inverse = {0,-xr->anchor.orientation.y,0,xr->anchor.orientation.w};
++        const XrVector3f pos = loc.pose.position, a = xr->anchor.position;
++        const XrVector3f o = rotate(inverse,(XrVector3f){pos.x-a.x,pos.y-a.y,pos.z-a.z});
++        const XrVector3f v = rotate(inverse,rotate(loc.pose.orientation,(XrVector3f){0,0,-1}));
++        h = con_pick(&con_live,(con_vec){o.x,o.y,o.z},(con_vec){v.x,v.y,v.z},grip);
++    }
++    /* Decide brake vs pointer on the squeeze edge, not halfway through a drag. */
++    if (!grip) s->brake = false;
++    else if (in->pressed[VR_STOP]) s->brake = pilot.persistent && h.panel < 0;
++    if (s->brake) h = (con_hit){.panel=-1};
++    if (!grip || !s->brake) in->held[VR_STOP] = false;
++    const bool pointing = grip && !s->brake;
++    if (pointing || h.panel >= 0) {
++        s->capture = true;
++        xr->wrist.anchored = false;
++        in->motion_x = in->motion_y = 0;
++    }
++    if (s->capture) {
++        in->pressed[VR_FIRE] = in->held[VR_FIRE] = false;
++        in->pressed[VR_GROUP_FIRE] = in->held[VR_GROUP_FIRE] = false;
++        if (!pointing && h.panel < 0 && !trigger && !xr->input.held[VR_GROUP_FIRE]) s->capture = false;
++    }
++    in->console = con_step(s,h,pointing,trigger,xr->input.pressed[VR_FIRE],frame->dt);
++    if (in->console) {
++        const XrHapticActionInfo info = {.type=XR_TYPE_HAPTIC_ACTION_INFO,.action=xr->click};
++        const XrHapticVibration pulse = {.type=XR_TYPE_HAPTIC_VIBRATION,.duration=18000000,
++                                         .frequency=XR_FREQUENCY_UNSPECIFIED,.amplitude=.32f};
++        xrApplyHapticFeedback(xr->session,&info,(const XrHapticBaseHeader *)&pulse);
++    }
++}
++
++static bool console_start(mw2_xr_game *xr)
++{
++    XrSystemProperties props = {.type=XR_TYPE_SYSTEM_PROPERTIES};
++    if (XR_FAILED(xrGetSystemProperties(xr->instance,xr->system,&props)) ||
++        props.graphicsProperties.maxLayerCount < 6) return false;
++    const XrSwapchainCreateInfo info = {
++        .type=XR_TYPE_SWAPCHAIN_CREATE_INFO,
++        .usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
++        .sampleCount=1,.faceCount=1,.arraySize=1,.mipCount=1,.width=CON_STRIDE,.height=CON_H
++    };
++    const SDL_GPUTransferBufferCreateInfo transfer = {
++        .usage=SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,.size=CON_STRIDE*CON_H*4
++    };
++    xr->upload=SDL_CreateGPUTransferBuffer(xr->gpu,&transfer);
++    if (!xr->upload || XR_FAILED(SDL_CreateGPUXRSwapchain(xr->gpu,xr->session,&info,
++            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,&xr->atlas.handle,&xr->atlas.images)))
++        return false;
++    xr->console.hit.panel = -1;
++    fprintf(stderr,"[openxr] console atlas %dx%d, layer limit %u\n",
++            CON_STRIDE,CON_H,props.graphicsProperties.maxLayerCount);
++    return true;
++}
++
++static XrPosef console_pose(const mw2_xr_game *xr, int i)
++{
++    const con_mount m = con_mounts[i];
++    XrQuaternionf yaw = {0,sinf(m.yaw*.5f),0,cosf(m.yaw*.5f)};
++    XrQuaternionf pitch = {-sinf(m.tilt*.5f),0,0,cosf(m.tilt*.5f)};
++    XrVector3f p = rotate(xr->anchor.orientation,(XrVector3f){m.p.x,m.p.y,m.p.z});
++    XrVector3f a = xr->anchor.position;
++    return (XrPosef){mul(xr->anchor.orientation,mul(yaw,pitch)),{a.x+p.x,a.y+p.y,a.z+p.z}};
++}
++
++static int console_layers(mw2_xr_game *xr, XrCompositionLayerQuad *faces,
++                          const XrCompositionLayerBaseHeader **layers)
++{
++    if (!xr->atlas.handle || !con_live.enabled || xr->menu_active || xr->blank_eyes) return 0;
++    for (int i=0; i<CON_PANELS; ++i) {
++        faces[i]=(XrCompositionLayerQuad){
++            .type=XR_TYPE_COMPOSITION_LAYER_QUAD,.space=xr->local,
++            .eyeVisibility=XR_EYE_VISIBILITY_BOTH,.pose=console_pose(xr,i),
++            .size={CON_WIDTH,CON_HEIGHT},
++            .subImage={xr->atlas.handle,{{i*CON_W,0},{CON_W,CON_H}},0}
++        };
++        layers[i]=(const XrCompositionLayerBaseHeader *)&faces[i];
++    }
++    if (!con_live.zoom || con_live.map) return CON_PANELS;
++    /* A magnified video inset uses the forward optical centre. Both eyes
++     * view the same monitor. Leave the world projection and head tracking alone. */
++    XrCompositionLayerQuad *scope=&faces[3];
++    *scope=faces[CON_RIGHT];
++    XrVector3f offset=rotate(scope->pose.orientation,(XrVector3f){0,.044f,.003f});
++    scope->pose.position.x+=offset.x;
++    scope->pose.position.y+=offset.y;
++    scope->pose.position.z+=offset.z;
++    scope->size=(XrExtent2Df){.282f,.112f};
++    XrFovf f=xr->views[0].fov;
++    int w=xr->targets[0].rect.extent.width, h=xr->targets[0].rect.extent.height;
++    float sx=w/(tanf(f.angleRight)-tanf(f.angleLeft)), sy=h/(tanf(f.angleUp)-tanf(f.angleDown));
++    int dx=(int)(sx*.11f),dy=(int)(sy*.044f);
++    int x=(int)(-sx*tanf(f.angleLeft)), y=(int)(sy*tanf(f.angleUp));
++    if (dx<1 || dy<1 || x<dx || y<dy || x+dx>w || y+dy>h) return CON_PANELS;
++    scope->subImage=(XrSwapchainSubImage){xr->targets[0].handle,{{x-dx,y-dy},{2*dx,2*dy}},0};
++    layers[3]=(const XrCompositionLayerBaseHeader *)scope;
++    return CON_PANELS+1;
++}
++
++/* Only redraw an atlas that changed. No readbacks or per-button GPU work. */
++static bool console_prepare(mw2_xr_game *xr)
++{
++    const con_control *s=&xr->console;
++    con_picture pic={.display=con_live,.panel=s->hit.panel,.x=s->hit.x,.y=s->hit.y,
++                     .hover=s->hit.key,.down=s->active};
++    if (s->active && con_delay(s->active)>0)
++        pic.progress=(int)fminf(100,100*s->held/con_delay(s->active));
++    if (xr->atlas_valid && memcmp(&pic,&xr->last_picture,sizeof pic)==0) return false;
++    uint32_t *pixels=SDL_MapGPUTransferBuffer(xr->gpu,xr->upload,true);
++    if (!pixels) return false;
++    for (int i=0;i<CON_PANELS;++i) con_draw((con_canvas){pixels+i*CON_W},i,&pic);
++    SDL_UnmapGPUTransferBuffer(xr->gpu,xr->upload);
++    xr->last_picture=pic;
++    return true;
++}
++
+ static XrPosef menu_pose(const mw2_xr_game *xr)
+ {
+     const XrVector3f l = xr->views[0].pose.position, r = xr->views[1].pose.position;
+@@ -683,6 +838,7 @@ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+     } else {
+         xr->wrist.anchored = false;
+     }
++    console_input(xr, frame);
+     menu_pointer(xr, frame);
+     return 1;
+ }
+@@ -730,10 +886,14 @@ bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUCommandBuffer *commands, SDL_GPUTextu
+         hud.pose = xr->menu_panel;
+         hud.size = (XrExtent2Df){1.9f,1.425f};
+     }
+-    const XrCompositionLayerBaseHeader *layers[] = {
++    XrCompositionLayerQuad faces[4];
++    const XrCompositionLayerBaseHeader *layers[6] = {
+         (const XrCompositionLayerBaseHeader *)&projection, (const XrCompositionLayerBaseHeader *)&hud
+     };
+     perf_trace *trace = xr->profile;
++    int extra = console_layers(xr,faces,layers+2);
++    const bool redraw = extra && console_prepare(xr);
++    if (!redraw && !xr->atlas_valid) extra = 0;
+     const Uint64 acquire_at = trace ? SDL_GetTicksNS() : 0;
+     Uint64 submit_at = 0;
+     const XrSwapchainImageAcquireInfo acquire = {.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+@@ -763,8 +923,21 @@ bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUCommandBuffer *commands, SDL_GPUTextu
+         }
+         ++available;
+     }
++    uint32_t atlas_index = 0;
++    bool acquired = false;
++    if (ok && redraw) {
++        acquired = checked(xrAcquireSwapchainImage(xr->atlas.handle,&acquire,&atlas_index),"console acquire");
++        ok = acquired && checked(xrWaitSwapchainImage(xr->atlas.handle,&wait),"console wait");
++    }
+     if (ok) {
+         SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(commands);
++        if (acquired) {
++            const SDL_GPUTextureTransferInfo src = {.transfer_buffer=xr->upload,
++                .pixels_per_row=CON_STRIDE,.rows_per_layer=CON_H};
++            const SDL_GPUTextureRegion dst = {.texture=xr->atlas.images[atlas_index],
++                .w=CON_STRIDE,.h=CON_H,.d=1};
++            SDL_UploadToGPUTexture(pass,&src,&dst,false);
++        }
+         for (int i = first; i < MW2_XR_SURFACES; ++i) {
+             const surface *target = &xr->targets[i];
+             const SDL_GPUTextureLocation src = {.texture = surfaces[i]};
+@@ -787,7 +960,11 @@ bool mw2_xr_submit(mw2_xr_game *xr, SDL_GPUCommandBuffer *commands, SDL_GPUTextu
+     xr->direct_count = 0;
+     for (int i = first; i < available; ++i)
+         if (!checked(xrReleaseSwapchainImage(xr->targets[i].handle, &release), "xrReleaseSwapchainImage")) ok = false;
+-    if (!end_frame(xr, ok ? 2 : 0, ok ? layers : NULL) || !ok) return false;
++    if (acquired) {
++        if (!checked(xrReleaseSwapchainImage(xr->atlas.handle,&release),"console release")) ok = false;
++        xr->atlas_valid = ok;
++    }
++    if (!end_frame(xr, ok ? 2 + extra : 0, ok ? layers : NULL) || !ok) return false;
+     ++xr->submitted;
+     xr->last_eyes_blank = xr->blank_eyes;
+     if (reuse) ++xr->reused_blank_eyes;
+diff --git a/src/xr_game.h b/src/xr_game.h
+index 3ea95f0..9ffb95a 100644
+--- a/src/xr_game.h
++++ b/src/xr_game.h
+@@ -3,6 +3,7 @@
+ 
+ #include <stdbool.h>
+ #include "xr_pilot.h"
++#include "xr_console.h"
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+@@ -17,6 +18,7 @@ typedef enum {
+ 
+ typedef struct {
+     float move_x, move_y, aim_x, aim_y, panel_x, panel_y;
++    con_action console;
+     float motion_x, motion_y;
+     bool pointing;
+     bool held[VR_BUTTON_COUNT], pressed[VR_BUTTON_COUNT];
+diff --git a/tests/test_xr_console.c b/tests/test_xr_console.c
+new file mode 100644
+index 0000000..c099c7a
+--- /dev/null
++++ b/tests/test_xr_console.c
+@@ -0,0 +1,80 @@
++/* cc -std=c99 -Isrc tests/test_xr_console.c -lm -o test-console && ./test-console */
++#include "xr_console_art.h"
++#include <assert.h>
++#include <stdlib.h>
++
++static con_vec world(int i, float x, float y, float z)
++{
++    con_mount m = con_mounts[i];
++    float sy = sinf(m.yaw), cy = cosf(m.yaw), st = sinf(m.tilt), ct = cosf(m.tilt);
++    float w = z*ct-y*st;
++    return (con_vec){x*cy+w*sy,y*ct+z*st,w*cy-x*sy};
++}
++
++static con_hit touch(const con_display *d, int panel, int i, float gap, bool ray)
++{
++    con_rect r = con_box(panel,i,d);
++    con_vec v = world(panel,0,0,-1);
++    con_vec a = world(panel,((r.x+r.w*.5f)/CON_W-.5f)*CON_WIDTH,
++                     (.5f-(r.y+r.h*.5f)/CON_H)*CON_HEIGHT,.1f+gap);
++    con_vec p = con_mounts[panel].p;
++    a.x+=p.x; a.y+=p.y; a.z+=p.z;
++    return con_pick(d,a,v,ray);
++}
++
++static void press_test(con_display *d, int panel, int i, int hz)
++{
++    con_action key=con_key(panel,i,d);
++    con_hit h=touch(d,panel,i,.17f,true);
++    assert(h.panel==panel && h.key==key);
++    con_control s={0};
++    int fires=0;
++    float dt=1.f/hz;
++    for(int n=0;n<hz*2;++n) {
++        con_action k=con_step(&s,h,true,true,n==0,dt);
++        if(k) {
++            assert(k==key && n+1 >= hz*con_delay(key)-.01f);
++            ++fires;
++        }
++    }
++    assert(fires==1);
++    con_step(&s,h,true,false,false,dt);
++    s=(con_control){0};
++    h=touch(d,panel,i,-.001f,false);
++    assert(h.key==key);
++    assert(!con_step(&s,h,false,false,false,dt)); /* Appearing behind a key isn't a tap. */
++    assert(!con_step(&s,touch(d,panel,i,.035f,false),false,false,false,dt));
++    fires=0;
++    for(int n=0;n<hz*2;++n)
++        if(con_step(&s,h,false,false,false,dt)) ++fires;
++    assert(fires==1);
++}
++
++int main(int argc, char **argv)
++{
++    con_display d={.page=-1,.heading=246,.nav=2,.distance=1840,.range=2000,
++        .bearing=27,.heat=63,.group=0,.linked=true,.weapon={"ER Laser","PPC","LRM 10","Gauss"}};
++    for(int hz=60;hz<=120;hz+=30) {
++        for(int p=0;p<CON_PANELS;++p)
++            for(int i=0;i<con_count(p,&d);++i) press_test(&d,p,i,hz);
++        for(int n=0;n<=9;n++) {
++            con_display m={.page=1,.rows=n};
++            for(int i=0;i<=n;i++) press_test(&m,CON_MIDDLE,i,hz);
++        }
++        con_control s={0};
++        for(int i=0;i<2*hz;i++) {
++            con_hit h=touch(&d,1,i<hz?4:3,.16f,true);
++            assert(!con_step(&s,h,true,true,i==0,1.f/hz)); /* slide off Eject */
++        }
++        printf("%d Hz passed\n",hz);
++    }
++    static uint32_t pixels[CON_STRIDE * CON_H];
++    con_picture view={.display=d,.panel=0,.x=211,.y=228,.hover=CON_MAP};
++    for(int i=0;i<3;i++) con_draw((con_canvas){pixels+i*CON_W},i,&view);
++    for(int i=0;i<CON_STRIDE*CON_H;i++) assert((pixels[i]>>24)==255);
++    if (argc==2) {
++        FILE *file=fopen(argv[1],"wb");
++        assert(file && fwrite(pixels,1,sizeof pixels,file)==sizeof pixels);
++        fclose(file);
++    }
++}
+diff --git a/tools/glview.c b/tools/glview.c
+index 128eabe..8f7527f 100644
+--- a/tools/glview.c
++++ b/tools/glview.c
+@@ -214,7 +214,11 @@ static FILE *im_open_game_file(const char *rel)
+ static float      g_eye_pan, g_eye_tilt, g_zoom = 1.0f;   /* pilot_pan / pilot_tilt / zoom_factor (the cockpit view) */
+ static key_ramp_t g_zoom_ramp;
+ static SDL_Scancode g_zoom_reset_key = SDL_SCANCODE_UNKNOWN;
++#ifdef MW2_OPENXR
++#define A(name) (panel_action ? !strcmp(panel_action, name) : (g_im_ok && im_action(&g_im, name, k, e.key.mod)))
++#else
+ #define A(name) (g_im_ok && im_action(&g_im, name, k, e.key.mod))
++#endif
+ /* the port's own development keys in a mission (G free camera, [ ] fog density): only with MW2_DEBUG_KEYS=1 - in play
+  * every key belongs to GAMEKEY.MAP / INPUT.MAP (user report 2026-10-23: rebinding to G dropped the piloting) */
+ static void cheat_reset(void);
+@@ -9276,8 +9280,110 @@ static void vr_menu_picture(bool loading)
+     rb_present();
+ }
+ 
++/* Named panel actions enter the normal dispatch once, before the SDL queue.
++ * The command computer already interprets its own numbered rows. */
++static bool console_zoom;
++static bool console_event(SDL_Event *event, const char **action)
++{
++    static const char *const actions[] = {
++        [CON_OUT]="RADAR_ZOOM_OUT", [CON_MAP]="RADAR_MAP_TOGGLE", [CON_IN]="RADAR_ZOOM_IN",
++        [CON_NAV]="NEXT_NAVPOINT", [CON_AUTO]="TOGGLE_AUTOPILOT", [CON_GOALS]="DISPLAY_OBJECTIVES",
++        [CON_STATUS]="USER_MENU", [CON_COMMS]="ALL_PT_MENU", [CON_POWER]="SHUTDOWN_MECH",
++        [CON_OVERRIDE]="OVERRIDE_SHUTDOWN", [CON_EJECT]="EJECT",
++        [CON_GROUP1]="ADD_WEAPON_TO_GROUP_1", [CON_GROUP2]="ADD_WEAPON_TO_GROUP_2",
++        [CON_GROUP3]="ADD_WEAPON_TO_GROUP_3", [CON_LINK]="TOGGLE_GROUP_FIRE"
++    };
++    *action = NULL;
++    con_action key = g_vr_frame.input.console;
++    g_vr_frame.input.console = CON_NONE;
++    if (!key || !g_sim_ok || !g_pl_ok || g_mm_depth || g_paused || g_sim.over ||
++        g_sim.ending || g_sim.player_unit.destroyed || !g_vr_frame.focused) return false;
++    if (key >= CON_GROUP1 && key <= CON_GROUP3 &&
++        (g_sel_weapon < 0 || g_sel_weapon >= g_sim.player_unit.weapon_count || g_sel_weapon >= 32)) return false;
++    if (key == CON_ZOOM) {
++        console_zoom = !console_zoom;
++        return false;
++    }
++    if (key == CON_CYCLE) {
++        if (g_sim.player_unit.weapon_count > 0) g_sel_weapon = weapon_next(&g_sim.player_unit, g_sel_weapon, 0, 0);
++        return false;
++    }
++    *event = (SDL_Event){.type=SDL_EVENT_KEY_DOWN};
++    event->key.down = true;
++    if (key >= CON_ROW1) {
++        if (g_cc_page < 0 || g_cc_page != con_live.page) return false;
++        if (key == CON_BACK) event->key.key = SDLK_ESCAPE;
++        else {
++            int row = key-CON_ROW1;
++            if (row >= con_live.rows) return false;
++            event->key.key = SDLK_0 + con_live.number[row];
++        }
++    } else {
++        *action = actions[key];
++    }
++    return true;
++}
++
++static void console_instruments(void)
++{
++    con_display d = {.page=-1,.nav=-1};
++    if (!g_sim_ok || !g_pl_ok || g_mm_depth || g_paused || g_sim.over ||
++        g_sim.ending || g_sim.player_unit.destroyed) {
++        con_live = d;
++        console_zoom = false;
++        return;
++    }
++    const combat_unit *pu = &g_sim.player_unit;
++    d.enabled = true;
++    d.zoom = console_zoom;
++    d.heading = ((int)lrintf(g_pl.heading) % 360 + 360) % 360;
++    d.range = g_satmap ? (int)(500.f/(1<<g_sat_i)) : (int)(RADAR_CM[g_radar_i]/100.f);
++    d.autopilot = g_autopilot;
++    d.map = g_satmap;
++    d.goals = g_show_objectives;
++    d.linked = g_group_fire;
++    d.group = -1;
++    d.startup = g_sim.now < g_sim.player_online_at && !getenv("MW2_NO_STARTUP");
++    d.heat = (int)fmaxf(0,fminf(999,pu->heat));
++    d.shutdown = pu->shutdown;
++    d.override = pu->override;
++    if (g_nav_sel >= 0 && g_nav_sel < g_sim.nav_count) {
++        float dx = g_sim.navs[g_nav_sel].x - g_pl.origin[0];
++        float dz = g_sim.navs[g_nav_sel].z - g_pl.origin[2];
++        d.nav = g_nav_sel;
++        d.distance = (int)(hypotf(dx,dz)/100.f);
++        d.bearing = (int)(atan2f(dx,dz)*57.29578f - g_pl.heading);
++    }
++    if (g_sel_weapon >= 0 && g_sel_weapon < pu->weapon_count) {
++        d.selected = g_sel_weapon;
++        d.group = sel_group();
++        for (int i=0; i<4 && g_sel_weapon+i<pu->weapon_count; ++i) {
++            int w = pu->weapons[g_sel_weapon+i].weapon;
++            snprintf(d.weapon[i], sizeof d.weapon[i], "%.13s", ((unsigned)w < sizeof sim_weapon_short / sizeof *sim_weapon_short ? sim_weapon_short[w] : "--"));
++        }
++    }
++    if (g_cc_page >= 0) {
++        cc_row lines[10];
++        char title[32];
++        float rect[4], fraction;
++        int rows;
++        int n = cc_rows(g_cc_page,title,sizeof title,lines,&rows,rect,&fraction);
++        d.page = g_cc_page;
++        d.status = g_cc_page == CC_SYSTEMS;
++        for (int i=0;i<n && d.rows<9;++i) {
++            if (lines[i].num <= 0 || lines[i].num > 9) continue;
++            d.lit[d.rows] = !strcmp(lines[i].val,"On");
++            d.number[d.rows]=lines[i].num;
++            snprintf(d.row[d.rows],sizeof d.row[0],"%.*s",n>6?13:21,lines[i].text);
++            ++d.rows;
++        }
++    }
++    con_live = d;
++}
++
+ static void vr_scene(glr *r, glr_view *v, int w, int h)
+ {
++    console_instruments();
+     float anchor[3];
+     memcpy(anchor, v->eye, sizeof anchor);
+     const float heading = v->look_yaw;
+@@ -9880,7 +9986,12 @@ int main(int argc, char **argv)
+         /* the system's shortcuts off while the mission is played in front (see syskeys_update) */
+         syskeys_update(g_world && !g_mm_depth && !g_paused && (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS)
+                       && !(SDL_GetModState() & SDL_KMOD_GUI));   /* Cmd held: the system gets its shortcuts back (Cmd+Tab, Cmd+Shift+4 ...) */
++#ifdef MW2_OPENXR
++        const char *panel_action = NULL;
++        while ((g_vr && console_event(&e, &panel_action)) || SDL_PollEvent(&e)) {
++#else
+         while (SDL_PollEvent(&e)) {
++#endif
+             if (e.type == SDL_EVENT_QUIT) running = 0;
+             else if (dos_exit_requested || g_exit_state != DOS_EXIT_INACTIVE) continue;
+             else if ((g_mm_depth || g_paused) && (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL)
