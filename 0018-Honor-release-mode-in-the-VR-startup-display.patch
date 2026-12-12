@@ -1,0 +1,22 @@
+From e202eb36037d77268dd63e4e78bdf6b2b194ebf1 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sat, 12 Dec 2026 20:29:09 +0900
+Subject: [PATCH] Honor release mode in the VR startup display
+
+---
+ tools/glview.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/glview.c b/tools/glview.c
+index 60d1150..1450551 100644
+--- a/tools/glview.c
++++ b/tools/glview.c
+@@ -9343,7 +9343,7 @@ static void console_instruments(void)
+     d.goals = g_show_objectives;
+     d.linked = g_group_fire;
+     d.group = -1;
+-    d.startup = g_sim.now < g_sim.player_online_at && !getenv("MW2_NO_STARTUP");
++    d.startup = g_sim.now < g_sim.player_online_at && !mw2_development_env("MW2_NO_STARTUP");
+     d.heat = (int)fmaxf(0,fminf(999,pu->heat));
+     d.shutdown = pu->shutdown;
+     d.override = pu->override;

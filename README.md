@@ -4,34 +4,17 @@ I adapted [BatMahn’s MW2-Port](https://github.com/BatMahn/MW2-Port) for seated
 
 Pick a Clan Wolf or Jade Falcon mission in the headset, or start with Cadet Training. Read the briefing and drop straight into the cockpit.
 
-You’ll need your own copy of the original DOS CD. I’ve included an installer you can build locally. Game data stays on your computer and the Frame.
+You’ll need your own copy of the original DOS CD. The installer reads your files locally and sends them to your Frame over SSH.
 
-## Install from your disc
+## [Download the Steam Frame installer](https://github.com/astromaddie/MW2-Port-work/releases/latest/download/MW2-Steam-Frame.zip)
 
-On Ubuntu 24.04 or WSL2, start in a fresh clone of this repo. Set up SSH to the Frame and check that `ssh steamos@HOSTNAME` works. Replace `HOSTNAME` with your Frame’s address.
+Extract `MW2-Steam-Frame.zip` on your computer. You’ll need Python 3.9 or newer and the OpenSSH client. Check that `ssh steamos@HOSTNAME` works with your Frame’s address.
 
-```sh
-sudo apt install git curl make cmake ninja-build pkg-config python3 openssh-client \
-  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libvulkan-dev libwayland-dev
-bash install.sh "/path/to/disc.cue" steamos@HOSTNAME
-```
+1. On Windows, double-click `Install.cmd`. On macOS or Linux, run `sh install.sh` in the extracted folder.
+2. Enter the path to your game data. I use a ZIP with a single BIN/CUE pair. You can also choose the CUE beside its BIN, an ISO, an extracted disc or a game folder containing `cd/`.
+3. Enter `steamos@HOSTNAME` or your SSH alias. Close any games on the Frame and confirm. The installer restarts Steam when it adds the shortcut. Updates keep your saves.
 
-You can also pass a ZIP containing one BIN/CUE pair, an ISO, an extracted disc or a prepared game folder containing `cd/`. For mixed-mode discs use a single MODE1/2352 BIN and its CUE to keep the music. An ISO only has the data track.
-
-The script checks out the matching desktop revision and applies this repo’s VR patches in a temporary directory. It builds the patched SDL runtime and the OpenXR loader, then packages everything in `Install-MW2-Frame.pyz`. Your original files stay untouched.
-
-Close any games on the Frame before confirming. The installer checks the transfer before replacing the app. It keeps existing game files and saves. A new library entry needs a Steam restart. Existing shortcuts keep their settings. If you have several Steam profiles, use `--files-only` and follow the shortcut instructions under [Install on the Frame](#install-on-the-frame).
-
-## Reuse the installer
-
-Run `bash install.sh --build-only` to make the installer without connecting to a headset. You can move the resulting file to another computer with Python 3.9+ and OpenSSH. On Windows, use `py -3` in place of `python3`.
-
-```sh
-python3 Install-MW2-Frame.pyz "/path/to/backup.zip" --check
-python3 Install-MW2-Frame.pyz "/path/to/backup.zip" steamos@HOSTNAME
-```
-
-The first command checks the installer and disc locally. The second asks before installing. For a disc image, allow about 2 GB of temporary space on your computer and 1 GB free on the Frame.
+You can [check the download](https://github.com/astromaddie/MW2-Port-work/releases/latest) with SHA-256. If you have several Steam profiles, see [the manual shortcut instructions](#install-on-the-frame).
 
 ## First flight
 
@@ -54,6 +37,35 @@ See `FOLDER_SETUP.md` and `THIRD_PARTY.md` in the patched source for the disc la
 
 Other Steam Frame ports · [Ghost Bear’s Legacy](https://github.com/astromaddie/GBL-Port-work) · [Mercenaries](https://github.com/astromaddie/Mercs-Port-work)
 
+## Build the installer
+
+On Ubuntu 24.04 or WSL2, start in a fresh clone of this repo. Set up SSH to the Frame and check that `ssh steamos@HOSTNAME` works. Replace `HOSTNAME` with your Frame’s address.
+
+```sh
+sudo apt install git curl make cmake ninja-build pkg-config python3 openssh-client \
+  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libvulkan-dev libwayland-dev
+bash install.sh "/path/to/disc.cue" steamos@HOSTNAME
+```
+
+You can also pass a ZIP containing one BIN/CUE pair, an ISO, an extracted disc or a prepared game folder containing `cd/`. For mixed-mode discs use a single MODE1/2352 BIN and its CUE to keep the music. An ISO only has the data track.
+
+The script checks out the matching desktop revision and applies this repo’s VR patches in a temporary directory. It builds the patched SDL runtime and the OpenXR loader, then packages everything in `Install-MW2-Frame.pyz`. Your original files stay untouched.
+
+Close any games on the Frame before confirming. The installer checks the transfer before replacing the app. It keeps existing game files and saves. A new library entry needs a Steam restart. Existing shortcuts keep their settings. If you have several Steam profiles, use `--files-only` and follow the shortcut instructions under [Install on the Frame](#install-on-the-frame).
+
+### Reuse the installer
+
+Run `bash install.sh --build-only` to make the installer without connecting to a headset. You can move the resulting file to another computer with Python 3.9+ and OpenSSH. On Windows, use `py -3` in place of `python3`.
+
+```sh
+python3 Install-MW2-Frame.pyz "/path/to/backup.zip" --check
+python3 Install-MW2-Frame.pyz "/path/to/backup.zip" steamos@HOSTNAME
+```
+
+The first command checks the installer and disc locally. The second asks before installing. For a disc image, allow about 2 GB of temporary space on your computer and 1 GB free on the Frame.
+
+Run `bash install.sh --share` from a clean Git checkout to build the release ZIP. The packaging script checks the runtime file list and includes the dependency notices.
+
 ## Manual build
 
 I keep my VR changes here as a patch series. Start in an empty directory with your Git name and email configured. Use the upstream revision below even if the desktop port has moved on.
@@ -66,7 +78,7 @@ git switch -c steam-frame-vr 6eefc23f190a6d95ce979e7b9121ee51fac51cc2
 git am ../mw2-patches/*.patch
 ```
 
-The result matches the source tree I exported from `f7f97ef2b69ebd695153c3117b38111b4d74430f`. Your local commit IDs will differ. You’ll find the full controls and build notes in `docs/STEAM_FRAME.md` after applying the patches.
+The result matches the source tree I exported from `e202eb36037d77268dd63e4e78bdf6b2b194ebf1`. Your local commit IDs will differ. You’ll find the full controls and build notes in `docs/STEAM_FRAME.md` after applying the patches.
 
 ### Build for Steam Frame
 
