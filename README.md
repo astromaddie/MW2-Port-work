@@ -1,4 +1,4 @@
-# MechWarrior 2: 31st Century Combat on Steam Frame
+# MechWarrior 2: 31st Century Combat VR for Steam Frame
 
 I adapted [BatMahn’s MW2-Port](https://github.com/BatMahn/MW2-Port) for seated VR. It runs directly on Steam Frame as a native ARM64 SteamOS app using OpenXR. You don’t need a PC to play.
 
@@ -15,6 +15,12 @@ Extract `MW2-Steam-Frame.zip` on your computer. You’ll need Python 3.9 or newe
 3. Enter `steamos@HOSTNAME` or your SSH alias. Close any games on the Frame and confirm. The installer restarts Steam when it adds the shortcut. Updates keep your saves.
 
 You can [check the download](https://github.com/astromaddie/MW2-Port-work/releases/latest) with SHA-256. If you have several Steam profiles, see [the manual shortcut instructions](#install-on-the-frame).
+
+## Mission Menu and sight
+
+Touch **Mission Menu** beside the heat gauge on the centre Systems panel or press the right Menu button. Choose **End Mission / Mission Select** to leave the mission. Press B to resume.
+
+The 0.1.1 sight uses the game’s aim distance and projects separately for each eye. It gets smaller at long range and when you zoom. The zoom display follows the sight.
 
 ## First flight
 
@@ -35,9 +41,11 @@ I measured 119.75 stereo frames per second in `CYANSCN1` at 2160 × 2160 per eye
 
 See `FOLDER_SETUP.md` and `THIRD_PARTY.md` in the patched source for the disc layout and credits.
 
-Other Steam Frame ports · [Ghost Bear’s Legacy](https://github.com/astromaddie/GBL-Port-work) · [Mercenaries](https://github.com/astromaddie/Mercs-Port-work)
+Other Steam Frame ports · [Ghost Bear’s Legacy](https://github.com/astromaddie/GBL-Port-work) · [Mercenaries](https://github.com/astromaddie/Mercs-Port-work) · [MechWarrior 3](https://github.com/astromaddie/MechWarrior-3-VR-Steam-Frame) · [Pirate’s Moon](https://github.com/astromaddie/MechWarrior-3-Pirates-Moon-VR-Steam-Frame)
 
 ## Build the installer
+
+The release ZIP includes `BUILD-METADATA.json` with the engine revision and hashes. Use the accompanying `SHA256SUMS` to check the download before extraction. On macOS run `shasum -a 256 -c SHA256SUMS` in the download folder.
 
 On Ubuntu 24.04 or WSL2, start in a fresh clone of this repo. Set up SSH to the Frame and check that `ssh steamos@HOSTNAME` works. Replace `HOSTNAME` with your Frame’s address.
 
