@@ -1,0 +1,479 @@
+From abef47baa854bd8d129fba7eed2312ddddfdb222 Mon Sep 17 00:00:00 2001
+From: Madison <astromaddie@gmail.com>
+Date: Sun, 13 Dec 2026 15:00:16 +0900
+Subject: [PATCH] Project the cockpit sight at game depth and put Mission Menu
+ on the Systems display
+
+---
+ docs/STEAM_FRAME.md     |  6 ++++-
+ docs/VR_ARCHITECTURE.md |  2 +-
+ src/hud.c               | 27 ++++++++++++++++++++
+ src/hud.h               |  3 +++
+ src/msim.c              |  6 +++++
+ src/msim.h              |  3 +++
+ src/xr_console.h        |  8 ++++--
+ src/xr_console_art.h    | 12 ++++++---
+ src/xr_dashboard.h      |  9 +++++--
+ src/xr_game.c           |  7 +++++-
+ src/xr_menus.c          |  2 +-
+ src/xr_sight.h          | 41 ++++++++++++++++++++++++++++++
+ tests/test_xr_console.c |  4 ++-
+ tests/test_xr_sight.c   | 35 ++++++++++++++++++++++++++
+ tools/glview.c          | 55 +++++++++++++++++++++++++++++++++++++++++
+ 15 files changed, 208 insertions(+), 12 deletions(-)
+ create mode 100644 src/xr_sight.h
+ create mode 100644 tests/test_xr_sight.c
+
+diff --git a/docs/STEAM_FRAME.md b/docs/STEAM_FRAME.md
+index 2e687f4..0d17048 100644
+--- a/docs/STEAM_FRAME.md
++++ b/docs/STEAM_FRAME.md
+@@ -30,6 +30,10 @@ In Mission Select, D-pad left and right changes the list and up and down selects
+ 
+ ### Pilot Controls
+ 
++To leave a mission, touch **Mission Menu** beside the heat gauge on the centre Systems panel or press Right Menu. Choose **End Mission / Mission Select** to return to the mission list. B resumes play from pause.
++
++The reticle uses the game's aim distance and a separate projection for each eye. It shrinks at long range and when you zoom. The zoom display follows the sight.
++
+ Open Pilot Controls in the pause menu. D-pad up and down choose a row, left and right change it, and B goes back. A or a trigger click on a row advances its value. I share the settings across all three games through SDL's preferences folder, normally `~/.local/share/MechWarrior/Frame/pilot.toml`.
+ 
+ Hybrid starts with stick aiming. Let go of the stick to keep the current angle. Hold the right grip and rotate your wrist for smaller adjustments. Release it to rest your hand. Motion reverses the grip behaviour so you can aim continuously. Classic keeps the original stick behaviour for this port. I set motion sensitivity to 75% and smoothing to 25 ms by default.
+@@ -47,7 +51,7 @@ For direct touch, bring the right controller toward a key without squeezing the
+ | Panel | Controls |
+ | --- | --- |
+ | Navigation | Change range, toggle the satellite map, advance to the next nav point, toggle autopilot or show objectives. |
+-| Systems | Read heat and power state, open Status or Comms, and choose rows or Back. Hold Power or Override for 0.8 seconds. Hold Eject for 1.5 seconds. Moving off the key cancels a hold. |
++| Systems | Read heat and power state, open Mission Menu, Status or Comms, and choose rows or Back. Hold Power or Override for 0.8 seconds. Hold Eject for 1.5 seconds. Moving off the key cancels a hold. |
+ | Fire Control | Cycle selects the next weapon. Group 1, 2 and 3 assign it to a group. Link switches between chain and group fire. Zoom shows a magnified view on the right panel. |
+ 
+ ### Gloves and Radar
+diff --git a/docs/VR_ARCHITECTURE.md b/docs/VR_ARCHITECTURE.md
+index fce16fb..6e9a35e 100644
+--- a/docs/VR_ARCHITECTURE.md
++++ b/docs/VR_ARCHITECTURE.md
+@@ -9,7 +9,7 @@ The launcher starts the flight loop in `tools/glview.c`. Each display frame take
+ | Terrain, models, and cockpit representation 4 | The original geometry is rendered per eye with the runtime frustum and a cockpit-scale near plane. Both eyes use the same cockpit polygon order. |
+ | Sky and ground fills | The DOS horizon uses rays from each eye's frustum and basis. |
+ | Smoke and weapon effects | The game advances effects once. Eye passes draw them at world depth and billboard up stays aligned to world up. |
+-| Instruments, targeting, and pause menu | The HUD is drawn once into a transparent seated panel. Its targeting projection matches the panel's field of view. |
++| Instruments, targeting, and pause menu | The instruments and pause menu share a seated panel. Each eye projects the same aim point using its own position, rotation and field of view. The cockpit draws over the sight. |
+ | Inset cameras and satellite view | The existing instrument views render into the panel. |
+ | Mission Select, briefings, pause and results | A world-locked monoscopic panel with D-pad navigation and a pose-based Frame controller pointer. Returning to the mission or loading another one keeps the OpenXR session alive. |
+ 
+diff --git a/src/hud.c b/src/hud.c
+index c368260..5092e8c 100644
+--- a/src/hud.c
++++ b/src/hud.c
+@@ -397,6 +397,33 @@ static void bind_sprite(const hud *h, const hud_sprite *s, float scale)
+     bind_sprite_tex(h, s, h->antialias || s->smooth || scale * h->n > 1.01f ? RB_LINEAR : RB_NEAREST);
+ }
+ 
++#ifdef MW2_OPENXR
++/* Projected sprite corners are already in eye clip space. Do not snap
++ * them to panel pixels: doing so quantises the disparity between eyes. */
++void hud_sight(hud *h, const hud_sprite *s, const float xy[4][2], int width, int height)
++{
++    static const int order[6] = {0,1,3,0,3,2};
++    /* A single sample loses one-pixel strokes between eyes as the original
++     * Scale3x art recedes. Cover the centre and four subpixel corners in
++     * one draw. The offsets stay below half a pixel at every resolution. */
++    static const int taps[5][2] = {{0,0},{-1,-1},{1,-1},{-1,1},{1,1}};
++    float vertices[30][4];
++    const float dx=.68f/(float)width, dy=.68f/(float)height;
++    for (int i=0; i<30; ++i) {
++        const int j = order[i%6];
++        vertices[i][0] = xy[j][0] + (float)taps[i/6][0]*dx;
++        vertices[i][1] = xy[j][1] + (float)taps[i/6][1]*dy;
++        vertices[i][2] = (float)(j & 1);
++        vertices[i][3] = (float)(j >> 1);
++    }
++    bind_sprite(h, s, 2.f);
++    h->U.u_textured = 1;
++    h->U.u_smooth = 1;
++    for (int j=0; j<4; ++j) h->U.u_tint[j] = 1;
++    hud_put(h, &vertices[0][0], 30);
++}
++#endif
++
+ void hud_draw(hud *h, const hud_sprite *s, float x, float y, const float tint[4])
+ {
+     static const float one[4] = {1, 1, 1, 1};
+diff --git a/src/hud.h b/src/hud.h
+index fb8735e..5284394 100644
+--- a/src/hud.h
++++ b/src/hud.h
+@@ -56,6 +56,9 @@ float hud_px_x(const hud *h, float px);
+ float hud_px_y(const hud *h, float px);
+ void hud_end(hud *h);
+ /* Draw sprite with its hotspot at (x, y); tint multiplies the colour (1,1,1,1 = as is). */
++#ifdef MW2_OPENXR
++void hud_sight(hud *h, const hud_sprite *s, const float xy[4][2], int width, int height);
++#endif
+ void hud_draw(hud *h, const hud_sprite *s, float x, float y, const float tint[4]);
+ /* As hud_draw, k times the size (whole multiple: stays pixel-exact). */
+ void hud_draw_scaled(hud *h, const hud_sprite *s, float x, float y, int k);
+diff --git a/src/msim.c b/src/msim.c
+index 0a39782..5a9efbb 100644
+--- a/src/msim.c
++++ b/src/msim.c
+@@ -5915,6 +5915,9 @@ static void dos_player_aim_step(msim *s, player_aim_line *line, int first_frame)
+     dos_player_ray(s, from, dir);
+     dos_sync_hull_order(s);
+     const int hit = aim_ray(s, -1, from, dir, &best);
++#ifdef MW2_OPENXR
++    s->player_sight_cm = best;
++#endif
+     s->player_conv = aim_range_step(s, &s->player_aim, hit, best);
+     player_combat_pose(s);
+     dos_player_ray(s, line->from, dir);
+@@ -6037,6 +6040,9 @@ static void combat_step(msim *s, int32_t dt_ms, int dos_ticks, const player_aim_
+                 if (s->player_eye_ok && !mw2_development_env("MW2_AIM_BODY"))
+                     memcpy(from, s->player_eye, sizeof from);
+                 const int hit = aim_ray(s, -1, from, dir, &best);
++#ifdef MW2_OPENXR
++                s->player_sight_cm = best;
++#endif
+                 s->player_conv = aim_range_step(s, &s->player_aim, hit, best);
+                 for (int axis = 0; axis < 3; axis++) to[axis] = from[axis] + dir[axis] * s->player_conv;
+             } else if (tgt_ok) { to[0] = (float)s->actors[e].mech.origin[0]; to[1] = actor_aim_base(s, e) + s->height[e] * 0.55f; to[2] = (float)s->actors[e].mech.origin[2]; }
+diff --git a/src/msim.h b/src/msim.h
+index a0af0a6..46f5a66 100644
+--- a/src/msim.h
++++ b/src/msim.h
+@@ -297,6 +297,9 @@ typedef struct {
+     int          player_aim_free;  /* 1: with no target the player fires along the aim (the front end; missionsim keeps the nearest enemy) */
+     float        player_aim_yaw, player_aim_pitch;
+     float        player_eye[3];    /* the aim ray's origin: the player's eye object (unit +0x44, the EYEO node - the camera's), */
++#ifdef MW2_OPENXR
++    float        player_sight_cm;  /* unfiltered visual range before convergence smoothing */
++#endif
+     float        player_conv;      /* the convergence range the player's shots aim at (unit +0xa0; trace only) */
+     int          reticle_actor, reticle_bld;   /* the unit the player's aim ray last struck (0x10044810 -> DAT_1025a664, kept
+                                                 * while the ray strikes nothing): an actor, or a thing (building); -1 none */
+diff --git a/src/xr_console.h b/src/xr_console.h
+index 4a75273..9b55f6b 100644
+--- a/src/xr_console.h
++++ b/src/xr_console.h
+@@ -24,7 +24,7 @@ typedef enum {
+     CON_STATUS, CON_COMMS, CON_POWER, CON_OVERRIDE, CON_EJECT,
+     CON_GROUP1, CON_GROUP2, CON_GROUP3, CON_CYCLE, CON_LINK, CON_ZOOM,
+     CON_ROW1, CON_ROW2, CON_ROW3, CON_ROW4, CON_ROW5, CON_ROW6,
+-    CON_ROW7, CON_ROW8, CON_ROW9, CON_BACK
++    CON_ROW7, CON_ROW8, CON_ROW9, CON_BACK, CON_MISSION
+ } con_action;
+ typedef struct { int x, y, w, h; } con_rect;
+ enum { CON_FRIEND, CON_FOE, CON_NEUTRAL, CON_WAYPOINT, CON_BLIPS=128 };
+@@ -38,6 +38,7 @@ typedef struct {
+     int count, contacts;
+     bool radar;
+     int heading, nav, distance, range, bearing, heat, group, selected, page, rows;
++    float zoom_center[2];  /* left eye clip space */
+     bool enabled, map, autopilot, goals, shutdown, linked, override, zoom, startup, status, lit[9];
+     char weapon[4][14], row[10][22];
+     int number[10];
+@@ -79,7 +80,7 @@ typedef struct {
+ 
+ static inline int con_count(int panel, const con_display *d)
+ {
+-    return panel != CON_MIDDLE ? 6 : d->page < 0 ? 5 : d->rows + 1;
++    return panel == CON_MIDDLE && d->page >= 0 ? d->rows + 1 : 6;
+ }
+ 
+ static inline con_rect con_box(int panel, int i, const con_display *d)
+@@ -90,6 +91,7 @@ static inline con_rect con_box(int panel, int i, const con_display *d)
+         return (con_rect){20 + 174*(i%2), 56 + i/2*45, 170, 41};
+     }
+     if (panel == CON_MIDDLE) {
++        if (i == 5) return (con_rect){226, 66, 116, 46};
+         if (i >= 3) return (con_rect){53+(i-3)*160, 229, 118, 67};
+         return (con_rect){40+i*106, 140, 92, 35};
+     }
+@@ -100,6 +102,7 @@ static inline con_rect con_box(int panel, int i, const con_display *d)
+  * moving the target out from under a controller while confirming a hold. */
+ static inline float con_surface(con_action key)
+ {
++    if (key == CON_MISSION) return .00963f;  /* Systems glass */
+     if (key >= CON_ROW1) return .04212f;
+     if (key == CON_OVERRIDE || key == CON_EJECT) return .036f;
+     return key ? .01845f : 0.f;
+@@ -109,6 +112,7 @@ static inline con_action con_key(int panel, int i, const con_display *d)
+ {
+     if (panel == CON_MIDDLE && d->page >= 0)
+         return i == d->rows ? CON_BACK : (con_action)(CON_ROW1 + i);
++    if (panel == CON_MIDDLE && i == 5) return CON_MISSION;
+     return (con_action)((panel == CON_LEFT ? CON_OUT : panel == CON_RIGHT ? CON_GROUP1 : CON_STATUS) + i);
+ }
+ 
+diff --git a/src/xr_console_art.h b/src/xr_console_art.h
+index ee6cc02..0334218 100644
+--- a/src/xr_console_art.h
++++ b/src/xr_console_art.h
+@@ -173,9 +173,9 @@ static void con_draw(con_canvas a, int panel, const con_picture *pic)
+         con_text(a,257,166,2,str,C_GREEN);
+     } else if (panel==CON_MIDDLE && d->page<0) {
+         for (int i=0;i<20;i++)
+-            con_fill(a,35+i*16,65,12,24,i*5>=d->heat ? C_FRAME : i<12 ? C_GREEN : i<16 ? C_GOLD : 0xf34b31);
+-        snprintf(str,sizeof str,"HEAT %03d   CORE %s",d->heat,d->shutdown?"OFFLINE":d->startup?"STARTUP":"ONLINE");
+-        con_text(a,192,98,2,str,d->shutdown ? C_GOLD : C_GREEN);
++            con_fill(a,40+i*9,68,7,18,i*5>=d->heat ? C_FRAME : i<12 ? C_GREEN : i<16 ? C_GOLD : 0xf34b31);
++        snprintf(str,sizeof str,"HEAT %03d %s",d->heat,d->shutdown?"OFFLINE":d->startup?"STARTUP":"ONLINE");
++        con_text(a,129,94,2,str,d->shutdown ? C_GOLD : C_GREEN);
+     } else if (panel==CON_MIDDLE && !d->rows) {
+         con_text(a,192,143,3,"No wingmates",C_GOLD);
+     } else if (panel==CON_RIGHT) {
+@@ -199,6 +199,12 @@ static void con_draw(con_canvas a, int panel, const con_picture *pic)
+             (k==CON_ZOOM && d->zoom) || (k==CON_OVERRIDE && d->override) || (k==CON_LINK && d->linked) ||
+             (k>=CON_GROUP1 && k<=CON_GROUP3 && (int)k-CON_GROUP1==d->group);
+         bool hot=pic->hover==k, push=pic->down==k;
++        if (k==CON_MISSION) {
++            con_bevel(a,r,hot?0x976227:0x23594d,push?C_SEAM:C_GREEN,push?C_EDGE:C_SEAM);
++            con_text(a,r.x+r.w/2,r.y+6,2,"Mission",C_WHITE);
++            con_text(a,r.x+r.w/2,r.y+25,2,"Menu",C_WHITE);
++            continue;
++        }
+         bool guard=k==CON_OVERRIDE || k==CON_EJECT;
+         unsigned base=k==CON_EJECT ? 0xb42d20 : hot ? 0x916630 : lit ? 0x335a51 : 0x53656c;
+         const char *label=k==CON_BACK ? "Back" : k>=CON_ROW1 ? d->row[i] : names[k];
+diff --git a/src/xr_dashboard.h b/src/xr_dashboard.h
+index 5cfea48..10cd922 100644
+--- a/src/xr_dashboard.h
++++ b/src/xr_dashboard.h
+@@ -146,6 +146,8 @@ static bool dash_update(SDL_GPUDevice *gpu, dashboard *d, SDL_GPUCommandBuffer *
+                      .hover=s->hit.key,.down=s->active};
+     if (s->active && con_delay(s->active)>0)
+         pic.progress=(int)fminf(100,100*s->held/con_delay(s->active));
++    /* Zoom reads from the eye directly. Head movement never dirties the panel art. */
++    pic.display.zoom_center[0]=pic.display.zoom_center[1]=0;
+     if (d->valid && !memcmp(&pic,&d->previous,sizeof pic)) return true;
+     uint32_t *pixels=SDL_MapGPUTransferBuffer(gpu,d->upload,true);
+     if (!pixels) return false;
+@@ -168,9 +170,12 @@ static void dash_zoom(dashboard *d, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *w
+                       int w, int h, const float *f)
+ {
+     float sx=w/(f[1]-f[0]), sy=h/(f[3]-f[2]);
+-    int x=(int)(-sx*f[0]), y=(int)(sy*f[3]);
++    int x=(int)((con_live.zoom_center[0]+1.f)*.5f*w);
++    int y=(int)((1.f-con_live.zoom_center[1])*.5f*h);
+     int dx=(int)(sx*.11f), dy=(int)(sy*.052f);
+-    if (dx<1 || dy<1 || x<dx || y<dy || x+dx>w || y+dy>h) return;
++    if (dx<1 || dy<1 || 2*dx>w || 2*dy>h) return;
++    x=SDL_clamp(x,dx,w-dx);
++    y=SDL_clamp(y,dy,h-dy);
+     const SDL_GPUBlitInfo blit={
+         .source={.texture=world,.x=x-dx,.y=y-dy,.w=2*dx,.h=2*dy},
+         .destination={.texture=d->atlas,.x=808,.y=63,.w=304,.h=146},
+diff --git a/src/xr_game.c b/src/xr_game.c
+index 358d10f..9b17043 100644
+--- a/src/xr_game.c
++++ b/src/xr_game.c
+@@ -551,6 +551,10 @@ static void console_input(mw2_xr_game *xr, mw2_vr_frame *frame)
+         const XrHapticVibration pulse = {.type=XR_TYPE_HAPTIC_VIBRATION,.duration=18000000,
+                                          .frequency=XR_FREQUENCY_UNSPECIFIED,.amplitude=.32f};
+         xrApplyHapticFeedback(xr->session,&info,(const XrHapticBaseHeader *)&pulse);
++        if (in->console == CON_MISSION) {
++            in->console = CON_NONE;
++            in->pressed[VR_MENU] = true;
++        }
+     }
+ }
+ 
+@@ -721,7 +725,8 @@ int mw2_xr_begin(mw2_xr_game *xr, mw2_vr_frame *frame)
+     }
+     if (xr->smoke) {
+         /* Deterministic display poses are available only for the one-shot unattended run. */
+-        const float yaw = elapsed >= 8 ? 3.14159265f : elapsed >= 4 ? 1.57079633f : 0.f;
++        /* The instruments come online during the last pose. */
++        const float yaw = getenv("XR_SIGHT_CAPTURE") ? 0.f : elapsed >= 8 ? 3.14159265f : elapsed >= 4 ? 1.57079633f : 0.f;
+         const XrQuaternionf orientation = {0, sinf(.5f*yaw), 0, cosf(.5f*yaw)};
+         for (int i = 0; i < MW2_XR_EYES; ++i) {
+             xr->views[i].pose = (XrPosef){orientation, rotate(orientation, (XrVector3f){i == 0 ? -.032f : .032f, 0, 0})};
+diff --git a/src/xr_menus.c b/src/xr_menus.c
+index 1ba8b5d..3f2031b 100644
+--- a/src/xr_menus.c
++++ b/src/xr_menus.c
+@@ -279,7 +279,7 @@ void vr_menus_draw(vr_menus *menu, hud *canvas, const mw2_vr_input *in)
+         hud_text(canvas, LIST_X, 437, "D-Pad: Scroll   A: Launch   B: Back", muted);
+         break;
+     case VR_MENU_PAUSE: {
+-        static const char *const choices[] = {"Resume Mission", "Restart Mission", "Mission Select", "Game Options", "Pilot Controls"};
++        static const char *const choices[] = {"Resume Mission", "Restart Mission", "End Mission / Mission Select", "Game Options", "Pilot Controls"};
+         hud_text(canvas, LIST_X, 25, "Mission Paused", accent);
+         for (int i = 0; i < 5; ++i) draw_row(canvas, i, choices[i], i == menu->row, i == hit);
+         hud_text(canvas, LIST_X, 437, "D-Pad: Choose   A: Select   B: Resume", muted);
+diff --git a/src/xr_sight.h b/src/xr_sight.h
+new file mode 100644
+index 0000000..3e97f6f
+--- /dev/null
++++ b/src/xr_sight.h
+@@ -0,0 +1,41 @@
++#ifndef XR_SIGHT_H
++#define XR_SIGHT_H
++
++#include <math.h>
++
++/* Seat coordinates in metres, +Y up, -Z forward. Project every corner
++ * separately so the sprite stays upright in the cockpit as the pilot rolls. */
++typedef struct {
++    float point[3], right[3], up[3], diameter;
++} xr_sight;
++
++static inline xr_sight xr_sight_make(float yaw, float pitch, float cm, int zoom)
++{
++    const float rad = 3.14159265f / 180.f;
++    const float sy = sinf(yaw*rad), cy = cosf(yaw*rad);
++    const float sp = sinf(pitch*rad), cp = cosf(pitch*rad);
++    const float d = cm > 0 && cm <= 150000.f ? cm*.01f : 1500.f;
++    /* A small angular floor keeps the original fine lines readable at range. */
++    const xr_sight s = {
++        {d*sy*cp, d*sp, -d*cy*cp}, {cy, 0, sy}, {-sp*sy, cp, sp*cy},
++        d*(.031f + 2.3f/(d+44.f))*(zoom ? .76f : 1.f)
++    };
++    return s;
++}
++
++static inline int xr_sight_project(const xr_sight *s, const float pos[3], const float q[4],
++                                   const float f[4], float u, float v, float out[2])
++{
++    float p[3];
++    for (int i=0; i<3; ++i)
++        p[i] = s->point[i]-pos[i]+s->diameter*(u*s->right[i]+v*s->up[i]);
++    /* Multiply by the inverse eye rotation, including head roll and cant. */
++    const float x=q[0], y=q[1], z=q[2], w=q[3];
++    const float a=2*(y*p[2]-z*p[1]), b=2*(z*p[0]-x*p[2]), c=2*(x*p[1]-y*p[0]);
++    const float depth=-(p[2]-w*c+x*b-y*a);
++    if (!(depth>.025f)) return 0;
++    out[0]=(2*(p[0]-w*a+y*c-z*b)/depth-f[1]-f[0])/(f[1]-f[0]);
++    out[1]=(2*(p[1]-w*b+z*a-x*c)/depth-f[3]-f[2])/(f[3]-f[2]);
++    return isfinite(out[0]) && isfinite(out[1]);
++}
++#endif
+diff --git a/tests/test_xr_console.c b/tests/test_xr_console.c
+index 4e664f5..1b18448 100644
+--- a/tests/test_xr_console.c
++++ b/tests/test_xr_console.c
+@@ -85,7 +85,9 @@ static void check_hands(const con_display *d)
+             glove_draw g=glove_place(hand,1,glove_cuffs[1],&s,false,.0045f);
+             assert(g.visible && g.curl==0);
+             con_vec p={g.palm[0][3],g.palm[1][3],g.palm[2][3]};
+-            con_vec delta=glove_add(glove_add(p,hand.forward,CON_TIP-.0045f),center,-1);
++            /* The Mission Menu touch area is glass and has no moving cap. */
++            float travel=k==CON_MISSION ? 0.f : .0045f;
++            con_vec delta=glove_add(glove_add(p,hand.forward,CON_TIP-travel),center,-1);
+             assert(fabsf(delta.x)+fabsf(delta.y)+fabsf(delta.z)<.00001f);
+             for (int j=0;j<3;j++) for (int a=0;a<4;a++) assert(isfinite(g.sleeve[j][a]));
+             g=glove_place(hand,1,glove_cuffs[1],&s,true,.0045f);
+diff --git a/tests/test_xr_sight.c b/tests/test_xr_sight.c
+new file mode 100644
+index 0000000..f591f5d
+--- /dev/null
++++ b/tests/test_xr_sight.c
+@@ -0,0 +1,35 @@
++/* cc -std=c99 -Isrc tests/test_xr_sight.c -lm -o test-sight && ./test-sight */
++#include "xr_sight.h"
++#include <assert.h>
++#include <stdio.h>
++
++int main(void)
++{
++    const float f[]={-1.4f,1.2f,-1.1f,1.3f}, q[]={0,0,0,1};
++    const float left[]={.2f-.032f,.04f,0}, right[]={.2f+.032f,.04f,0};
++    float a[2],b[2],last=1;
++    const float metres[]={20,100,800,1500};
++    for (int n=0;n<4;n++) {
++        const float d=metres[n];
++        const xr_sight s=xr_sight_make(0,0,d*100,0), z=xr_sight_make(0,0,d*100,1);
++        assert(s.diameter/d<last && s.diameter/d>=.020f);
++        assert(z.diameter<s.diameter && z.point[2]==s.point[2]);
++        last=s.diameter/d;
++        assert(xr_sight_project(&s,left,q,f,0,0,a));
++        assert(xr_sight_project(&s,right,q,f,0,0,b));
++        const float disparity=(a[0]-b[0])*(f[1]-f[0])*.5f;
++        const float lean=((a[0]+b[0])*(f[1]-f[0])*.5f+f[0]+f[1])*.5f;
++        assert(fabsf(.064f/disparity-d)<.001f*d);
++        assert(fabsf(lean+.2f/d)<.000001f);
++        printf("%.0f m, stereo %.6f, lateral %.6f\n",d,disparity,lean);
++    }
++    const float roll[]={0,0,.70710678f,.70710678f};
++    xr_sight s=xr_sight_make(0,0,0,0);
++    assert(s.point[2]==-1500.f);
++    assert(xr_sight_project(&s,left,roll,f,0,0,a));
++    assert(xr_sight_project(&s,left,roll,f,.5f,0,b));
++    assert(fabsf(a[0]-b[0])<.000001f && b[1]<a[1]);
++    s=xr_sight_make(180,0,1000,0);
++    assert(!xr_sight_project(&s,left,q,f,0,0,a));
++    return 0;
++}
+diff --git a/tools/glview.c b/tools/glview.c
+index 1450551..359eff4 100644
+--- a/tools/glview.c
++++ b/tools/glview.c
+@@ -9212,6 +9212,57 @@ static int dos_unit_draw_sequence(int unit)
+ }
+ 
+ #ifdef MW2_OPENXR
++#include "xr_sight.h"
++
++/* The sim owns the bearing and range. The pilot can move independently
++ * of that line. Draw in the world images before the cockpit covers them. */
++static void vr_sight(const hud_sprite *sprite, const glr_view *view, int w, int h)
++{
++    if (!sprite->tex || g_mm_depth || g_paused || g_sim.over || g_sim.player_unit.destroyed) return;
++    const xr_sight s = xr_sight_make(g_sim.player_aim_yaw - view->look_yaw,
++                                     g_sim.player_aim_pitch, g_sim.player_sight_cm, con_live.zoom);
++    const float span = (float)(sprite->w > sprite->h ? sprite->w : sprite->h);
++    if (span < 1) return;
++    for (int i=0; i<2; ++i) {
++        const mw2_vr_eye *eye = &g_vr_frame.eyes[i];
++        float corners[4][2];
++        int valid = 1;
++        for (int j=0; j<4; ++j) {
++            const float x = (sprite->left + (j & 1 ? sprite->w : 0)) / span;
++            const float y = -(sprite->top + (j & 2 ? sprite->h : 0)) / span;
++            valid &= xr_sight_project(&s, eye->pos, eye->quat, eye->tangents, x, y, corners[j]);
++        }
++        if (!valid) continue;
++        if (i == 0 && con_live.zoom)
++            xr_sight_project(&s, eye->pos, eye->quat, eye->tangents, 0, 0, con_live.zoom_center);
++        rb_xr_target(i, eye->width, eye->height);
++        rb_viewport(0, 0, eye->width, eye->height);
++        hud_sight(g_hud, sprite, corners, eye->width, eye->height);
++        if (g_vr_frame.smoke && g_vr_frame.elapsed > 9.5f && getenv("XR_SIGHT_CAPTURE")) {
++            static int captured[2];
++            if (!captured[i]) {
++                captured[i] = 1;
++                unsigned char pixels[192][192*3];
++                float center[2];
++                if (xr_sight_project(&s,eye->pos,eye->quat,eye->tangents,0,0,center)) {
++                    const int x=(int)((center[0]+1)*.5f*eye->width);
++                    const int y=(int)((center[1]+1)*.5f*eye->height);
++                    rb_read_rgb(x-96,y-96,192,192,pixels[0]);
++                    FILE *file=fopen(i ? "sight-r.ppm" : "sight-l.ppm","wb");
++                    if (file) {
++                        fprintf(file,"P6\n192 192\n255\n");
++                        for (int row=191; row>=0; --row) fwrite(pixels[row],1,192*3,file);
++                        fclose(file);
++                    }
++                    fprintf(stderr,"[openxr] sight %d at %d %d range %.2fm\n",i,x,y,g_sim.player_sight_cm*.01f);
++                }
++            }
++        }
++    }
++    rb_target(0);
++    rb_viewport(0, 0, w, h);
++}
++
+ static glr_vr_camera vr_camera(const mw2_vr_eye *eye, const float anchor[3], float heading)
+ {
+     const float x = eye->quat[0], y = eye->quat[1], z = eye->quat[2], w = eye->quat[3];
+@@ -13138,6 +13189,10 @@ int main(int argc, char **argv)
+                 /* only from the cockpit camera: the HUD pass (0x1001e5f2 -> 0x10022230) draws it while DAT_1024e674 is set,
+                  * which only mode 0 sets (0x1002e750); the external orbit, ordnance and ejection cameras clear it
+                  * (0x1002dca5). DOSBox YELLSCN1 'c': the HUD without the reticle */
++#ifdef MW2_OPENXR
++                if (g_vr && g_camode == 0 && !g_satmap) vr_sight(rs, &v, w, h);
++                else
++#endif
+                 if (g_camode == 0 && !g_satmap) {   /* (the satellite view: off, 0x10003380 case 4 saves and clears g_showCrosshair) */
+                     /* at the aim point's projection (DOS 0x29860 -> 0x3f320, 3Dfx 0x10022c40 -> 0x1002f9f0): x = centre + q,
+                      * y = (y1 - y0) - centre - q with the view's centre (y0 + y1 + 1) >> 1 (DOS 0x3ef30, 3Dfx 0x1002f779) -

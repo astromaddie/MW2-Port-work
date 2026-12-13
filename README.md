@@ -78,7 +78,7 @@ git switch -c steam-frame-vr 6eefc23f190a6d95ce979e7b9121ee51fac51cc2
 git am ../mw2-patches/*.patch
 ```
 
-The result matches the source tree I exported from `e202eb36037d77268dd63e4e78bdf6b2b194ebf1`. Your local commit IDs will differ. You’ll find the full controls and build notes in `docs/STEAM_FRAME.md` after applying the patches.
+The result matches the source tree I exported from `abef47baa854bd8d129fba7eed2312ddddfdb222`. Your local commit IDs will differ. You’ll find the full controls and build notes in `docs/STEAM_FRAME.md` after applying the patches.
 
 ### Build for Steam Frame
 
